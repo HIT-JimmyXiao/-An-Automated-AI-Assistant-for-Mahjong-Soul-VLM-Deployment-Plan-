@@ -221,6 +221,37 @@ _REWARD_GLYPH = (
     'Fqg/vBlwc/wXaD88OWAT/AM4PywP4BfgH/wv7AngEWA/QH/MGOARYAZwXYwT/BDgBjARuAAcAGAAEAAQAAAAAAAAAAA='
 )
 REWARD_ACTION = '终局奖励 · 关闭'
+SUMMARY_STAGE = '宝匣与羁绊'
+SUMMARY_ACTION = SUMMARY_STAGE + ' · 确认'
+
+
+def _summary_shape(img):
+    """Two framed gold headings persist even when the rematch button is absent."""
+    if not _valid(img):return False
+    h,w=img.shape[:2]
+    k=h/1369
+    for x,y,gap,nchars in ((1737,364,94,4),(1852,871,52,2)):
+        cx=round(w/2+(x-1280)*k)
+        cy=round(y*k)
+        dy=round(27*k)
+        width=round((gap+98)*k)
+        if cx-width<0 or cx+width>w:return False
+        b,g,r=cv2.split(img[cy-dy:cy+dy,cx-width:cx+width].astype(np.int16))
+        gold=(g>110)&(r>143)&(r-b>49)
+        def part(lo,hi):
+            return gold[:,width+round(lo*k):width+round(hi*k)]
+        left=part(-gap-88,-gap-12).mean(axis=1)
+        right=part(gap+12,gap+88).mean(axis=1)
+        rows=np.minimum(left,right)
+        mid=round(7*k)
+        if rows[dy-mid:dy+mid+1].max()<.88 or (rows>.7).sum()>max(4,9*k):
+            return False
+        # Require lettering between the paired strokes. Do not depend on
+        # points, character artwork, heart count or the progress bar fill.
+        ink=part(4-gap,gap-4)
+        if not .115<ink.mean()<.42:return False
+        if any(cell.mean()<.055 for cell in np.array_split(ink,nchars,axis=1)):return False
+    return True
 
 
 def _reward_shape(img):
@@ -340,9 +371,14 @@ class Lobby:
         # The animated results leave the underlying playfield visible. OCR
         # often drops the second character of 確認. Verify the actual strokes,
         # the full room title, 終局 and all four score rows before accepting.
-        point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
-        if not point:return []
         h,w=img.shape[:2]
+        point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
+        if not point and h<650 and _summary_shape(img):
+            # Re-read the same strokes at subpixel resolution on tiny clients.
+            large=cv2.resize(img,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
+            match=_locate_gold(large,2276,1255,_CONFIRM_GOLD)
+            if match:point=tuple(round(v/2) for v in match)
+        if not point:return []
         k=h/1369
         boxes=[(274,267,140,24),(1250,108,80,43),(2190,670,114,36),(1475,384,155,44),
                (1570,637,142,45),(1678,869,134,49),(1821,1095,128,47)]
@@ -351,10 +387,18 @@ class Lobby:
         cx,cy=round(w/2+634*k),round(1255*k)
         dx,dy=round(134*k),round(40*k)
         blue,green,red=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
-        replay_visible=((blue-red>42)&(blue-green>22)&(blue>85)).mean()>.58
+        blue_fraction=((blue-red>42)&(blue-green>22)&(blue>85)).mean()
+        replay_visible=blue_fraction>.58
+        summary=_summary_shape(img)
+        if summary:
+            boxes[:2]=[(274,267,140,26),(1250,111,69,40)]
         if replay_visible and (passive or self._stage in ('table','unknown')):
             boxes.extend([(1914,1255,105,38),(1914,1255,135,30)])
         results=self._fixed_words(img,boxes)
+        if summary and len(results)==len(boxes) and h<650 and results[0][1]<.90:
+            check=self._fixed_words(cv2.convertScaleAbs(img,alpha=2.4),[(274,267,150,24)])
+            if len(check)==1 and _norm(results[0][0]) in ('银之间'+self.mode,'银之间四人束'):
+                results=[check[0],*results[1:]]
         if len(results)!=len(boxes) or any(conf<.90 for _,conf in results[:2]):return []
         room,header,progress=[_norm(txt) for txt,_ in results[:3]]
         if room!='银之间'+self.mode or header!='终局':return []
@@ -375,7 +419,9 @@ class Lobby:
                 check=self._fixed_words(img,[(2190,670,120,38)])
                 progress_ok=(len(check)==1 and check[0][1]>=.98
                              and _norm(check[0][0])==progress)
-        if progress_ok:
+        if summary and blue_fraction<.10:
+            stage=SUMMARY_STAGE
+        elif progress_ok:
             stage='段位分'
         else:
             rows=[txt.strip().replace('−','-') for txt,_ in results[3:7]]
@@ -471,7 +517,7 @@ class Lobby:
         if (replay and labels=={'终局','银之间'+self.mode,'再来一场'} and len(words)==3
                 and all(v.anchored for v in words) and replay.y>.88*h and replay.x>.66*w):
             return '银之间'+self.mode+' · 再来一场',replay,'queue'
-        stage=labels & {'最终顺位','段位分'}
+        stage=labels & {'最终顺位','段位分',SUMMARY_STAGE}
         if (len(stage)==1 and labels=={'终局','银之间'+self.mode,'确认'}|stage
                 and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
             self._stage='table'

@@ -187,6 +187,7 @@ EN = {
     "对局来源不符": "Unexpected match",
     "等待明确的对局结算": "Waiting for final results",
     "终局奖励 · 关闭": "Dismiss match rewards",
+    "宝匣与羁绊 · 确认": "Confirm chest and bond results",
     "牌桌标题可见，等待发牌": "Table found. Waiting for deal.",
     "等待弹窗关闭": "Waiting for dialog to close",
     "等待段位场房间列表": "Waiting for ranked rooms",

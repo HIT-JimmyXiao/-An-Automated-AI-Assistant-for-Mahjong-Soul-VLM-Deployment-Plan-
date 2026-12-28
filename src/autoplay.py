@@ -12,7 +12,7 @@ import cv2
 from table_link import table_id,send_local
 from engine import title
 from actions import abort_choice
-from lobby import Lobby, REWARD_ACTION
+from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
@@ -307,9 +307,12 @@ class Session:
         skipping=label.startswith('跳过')
         same_offer=self.skip_visible and skipping
         repeat=same_offer or (not skipping and key==self.last)
-        if repeat and key[0]=='菜单' and self.retries>=1:
-            self.status='等待菜单变化 · '+label
-            return False
+        if repeat and menu and self.retries>=1:
+            # Only a fully re-attested final summary may retry after the cap.
+            # A new match request, a dialog or a generic OK never qualifies.
+            if label!=SUMMARY_ACTION or now-self.last_at<min(60,10*(self.retries+1)):
+                self.status='等待菜单变化 · '+label
+                return False
         if repeat and now-self.last_at<retry_delay(label,self.retries):
             self.status='等待画面变化 · '+label
             return False
@@ -330,6 +333,14 @@ class Session:
         if menu and label==REWARD_ACTION and self.lobby._reward_page(current)!=point:
             self.status='目标移动，重新识别'
             return False
+        if menu and label==SUMMARY_ACTION:
+            # The confirm button also appears on unrelated result pages.
+            # Verify the headings, room, match end and button on this frame.
+            words=self.lobby._finish_page(current,passive=True)
+            if not (any(v.anchored and v.text==SUMMARY_STAGE for v in words)
+                    and any(v.anchored and v.text=='确认' and (v.x,v.y)==point for v in words)):
+                self.status='目标移动，重新识别'
+                return False
         if key[0]!='菜单':
             # The skip slot is unchanged when a chi/pon offer changes to
             # a win. Recheck the whole banner row, not only the tap pixel.
@@ -475,8 +486,9 @@ class Session:
         # that the last result click landed, even when the pixel delta is small.
         if point and self.awaiting and not self.awaiting[2]:
             previous=self.awaiting[0]
-            if ((self.status==REWARD_ACTION and previous=='段位分 · 确认')
-                    or (previous==REWARD_ACTION and self.status.endswith(' · 再来一场'))):
+            if ((self.status in (REWARD_ACTION,SUMMARY_ACTION) and previous=='段位分 · 确认')
+                    or (previous==REWARD_ACTION and self.status==SUMMARY_ACTION)
+                    or (previous in (REWARD_ACTION,'段位分 · 确认') and self.status.endswith(' · 再来一场'))):
                 self.confirmations+=1
                 self.last_feedback='画面已变 · '+previous
                 self.awaiting=None
