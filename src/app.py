@@ -184,7 +184,14 @@ class Window(QWidget):
             self.resize(w,h)
             self.move(a.x()+max(0,(a.width()-w)//2),a.y()+max(0,(a.height()-h-31)//2))
         place()
-        QTimer.singleShot(240,place)
+        # Qt cancels child timers when their owning panel is destroyed.
+        self.placement=QTimer(self)
+        self.placement.setSingleShot(True)
+        self.placement.timeout.connect(place)
+        self.placement.start(240)
+        self.copy_reset=QTimer(self)
+        self.copy_reset.setSingleShot(True)
+        self.copy_reset.timeout.connect(lambda:self.copybtn.setText('复制快照'))
         self.pause()
     def style_name(self):return self.style_box.currentData()
     def switch_language(self):
@@ -386,7 +393,7 @@ class Window(QWidget):
     def copy(self):
         if self.rep and not self.rep.get('error') and (self.src!='实时' or time.monotonic()-self.last_ok<5):
             QApplication.clipboard().setText(self.writer.last)
-            self.copybtn.setText('快照已复制');QTimer.singleShot(1400,lambda:self.copybtn.setText('复制快照'))
+            self.copybtn.setText('快照已复制');self.copy_reset.start(1400)
     def on_result(self,tag,msg,b,r,device):
         if tag!=self.tag or self.closing:return
         now=time.monotonic()
@@ -453,7 +460,9 @@ class Window(QWidget):
             self.on_result(self.tag,'画面已超时，等待重新确认',None,None,'')
     def closeEvent(self,event):
         if not self.closing:
-            self.closing=True;self.timer.stop();self.watch.stop();self.reader.finish();self.writer.publish('已关闭')
+            self.closing=True;self.timer.stop();self.watch.stop()
+            self.placement.stop();self.copy_reset.stop()
+            self.reader.finish();self.writer.publish('已关闭')
             self.start_when_ready=False
             self.setWindowTitle(ui('雀魂读牌台 · 正在关闭…'))
             self.setEnabled(False)

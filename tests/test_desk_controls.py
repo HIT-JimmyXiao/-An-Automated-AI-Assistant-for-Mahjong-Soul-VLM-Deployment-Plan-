@@ -1,6 +1,7 @@
 """Isolated controls, no production reader thread, host, input or status writes."""
 import ctypes as C
 import json
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -143,6 +144,18 @@ class DeskControls(unittest.TestCase):
         self.assertIsNone(self.w.auto)
         self.assertFalse(self.latest()['enabled'])
         self.launch.assert_not_called()
+
+    def test_delayed_callbacks_end_with_the_panel(self):
+        other=Fixture()
+        other.setAttribute(app.Qt.WA_DontShowOnScreen,True)
+        other.reader.finish()
+        other.copy_reset.start(210)
+        self.assertTrue(other.placement.isActive())
+        with patch.object(sys,'excepthook') as error:
+            sip.delete(other)
+            time.sleep(.30)
+            self.qt.processEvents()
+            error.assert_not_called()
 
     def test_launch_error_visible_and_can_retry(self):
         self.identity.return_value=None

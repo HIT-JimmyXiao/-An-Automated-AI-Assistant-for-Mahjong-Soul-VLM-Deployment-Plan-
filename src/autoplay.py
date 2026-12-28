@@ -12,7 +12,7 @@ import cv2
 from table_link import table_id,send_local
 from engine import title
 from actions import abort_choice
-from lobby import Lobby
+from lobby import Lobby, REWARD_ACTION
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
@@ -327,6 +327,9 @@ class Session:
         if not ok() or img.shape!=current.shape:
             self.status='窗口变化，重新识别'
             return False
+        if menu and label==REWARD_ACTION and self.lobby._reward_page(current)!=point:
+            self.status='目标移动，重新识别'
+            return False
         if key[0]!='菜单':
             # The skip slot is unchanged when a chi/pon offer changes to
             # a win. Recheck the whole banner row, not only the tap pixel.
@@ -467,5 +470,15 @@ class Session:
             self.lobby.reset_candidate()
             self._lobby_epoch=epoch
         self.status,point=self.lobby.observe(img)
+        # The semi-transparent overlay changes very little of the full frame.
+        # Two independent verified observations of the next step also prove
+        # that the last result click landed, even when the pixel delta is small.
+        if point and self.awaiting and not self.awaiting[2]:
+            previous=self.awaiting[0]
+            if ((self.status==REWARD_ACTION and previous=='段位分 · 确认')
+                    or (previous==REWARD_ACTION and self.status.endswith(' · 再来一场'))):
+                self.confirmations+=1
+                self.last_feedback='画面已变 · '+previous
+                self.awaiting=None
         if point and not self.send(grab,img,point,self.status,('菜单',self.status),menu_epoch=epoch):
             self.lobby.not_sent()

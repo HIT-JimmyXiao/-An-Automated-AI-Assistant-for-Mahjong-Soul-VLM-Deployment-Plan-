@@ -24,7 +24,7 @@ _CONVERT = str.maketrans({
     '錄':'录', '換':'换', '異':'异', '動':'动', '會':'会', '區':'区', '個':'个',
     '敗':'败', '績':'绩', '總':'总', '終':'终', '達':'达', '啟':'启', '發':'发',
     '餘':'余', '額':'额', '護':'护', '無':'无', '驗':'验', '證':'证', '碼':'码',
-    '與':'与', '現':'现', '錢':'钱', '裡':'里',
+    '與':'与', '現':'现', '錢':'钱', '裡':'里', '獲':'获',
 })
 _ROOMS = {'铜之间', '银之间', '金之间', '玉之间', '王座之间'}
 _HOME = {'友人场','比赛场','大会室','活动场','休闲场','特殊场'}
@@ -214,6 +214,39 @@ def _valid(img):
             and 1.42 <= img.shape[1] / img.shape[0] <= 2.45)
 
 
+# The gold four-character heading on the post-match overlay. OCR often
+# recognizes only the first two characters. No reward items are encoded.
+_REWARD_GLYPH = (
+    'AAAAAAAAAAAAIADgBGAAAAm4C7AG0A+AH+A/8BdwDxA5cBHwH+ANkDlgGeAG+D8QP2AZ4B/gP7wJYDHw'
+    'Fqg/vBlwc/wXaD88OWAT/AM4PywP4BfgH/wv7AngEWA/QH/MGOARYAZwXYwT/BDgBjARuAAcAGAAEAAQAAAAAAAAAAA='
+)
+REWARD_ACTION = '终局奖励 · 关闭'
+
+
+def _reward_shape(img):
+    """Require both gold rules, all four glyphs and clear space below the items."""
+    if not _valid(img):return False
+    h,w=img.shape[:2]
+    k=h/1369
+    def roi(x,y,dx,dy):
+        left=round(w/2+(x-1280-dx)*k)
+        right=round(w/2+(x-1280+dx)*k)
+        return img[round((y-dy)*k):round((y+dy)*k),left:right]
+    for y in (415,926):
+        b,g,r=cv2.split(roi(1280,y,960,5).astype(np.int16))
+        rule=(g>85)&(r-b>26)&(g-b>15)&(r>=g-6)
+        if rule.mean(axis=1).max()<.94:return False
+    b,g,r=cv2.split(roi(1294,317,216,54).astype(np.int16))
+    mask=((r>209)&(g>168)&(r-b>56)).astype(np.uint8)*255
+    ink=cv2.resize(mask,(64,16),interpolation=cv2.INTER_AREA)>108
+    ref=_glyph(_REWARD_GLYPH,16)>0
+    for actual,expected in zip(np.hsplit(ink,4),np.hsplit(ref,4)):
+        if np.count_nonzero(actual^expected)>.28*expected.sum():return False
+    # Keep the tap away from the cards, their captions and the next screen.
+    b,g,r=cv2.split(roi(1280,879,100,10))
+    return bool(((g<92)&(r<100)).mean()>.98)
+
+
 class Lobby:
     def __init__(self, mode='四人东'):
         self.mode = _norm(mode)
@@ -288,6 +321,21 @@ class Lobby:
             return None
         return _Word('确认',1.,*point,True)
 
+    def _reward_page(self,img):
+        if not _reward_shape(img):return None
+        lines=self._fixed_words(img,[(274,267,140,26),(1250,111,69,40),(1189,317,109,56)])
+        # At 540p a darkened 東 can resemble 束. Re-read the wider title
+        # at higher contrast, never map an ambiguous glyph to a game mode.
+        if img.shape[0]<650 and len(lines)==3 and lines[0][1]<.90:
+            bright=cv2.convertScaleAbs(img,alpha=2.4)
+            check=self._fixed_words(bright,[(274,267,150,24)])
+            if len(check)==1 and _norm(lines[0][0]) in ('银之间'+self.mode,'银之间四人束'):
+                lines=[check[0],*lines[1:]]
+        if len(lines)!=3 or any(p<.90 for _,p in lines):return None
+        if [_norm(s) for s,_ in lines]!=['银之间'+self.mode,'终局','获得']:return None
+        h,w=img.shape[:2]
+        return w//2,round(h*.642)
+
     def _finish_page(self,img,*,passive=False):
         # The animated results leave the underlying playfield visible. OCR
         # often drops the second character of 確認. Verify the actual strokes,
@@ -298,9 +346,13 @@ class Lobby:
         k=h/1369
         boxes=[(274,267,140,24),(1250,108,80,43),(2190,670,114,36),(1475,384,155,44),
                (1570,637,142,45),(1678,869,134,49),(1821,1095,128,47)]
-        # Passive recognition may begin on the final page itself. The extra
-        # evidence authorizes stopping only, never replaying without provenance.
-        if passive or self.confirmed:
+        # A long reward animation or a panel restart can outlive the room
+        # attestation. Only a complete results layout can establish it again.
+        cx,cy=round(w/2+634*k),round(1255*k)
+        dx,dy=round(134*k),round(40*k)
+        blue,green,red=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
+        replay_visible=((blue-red>42)&(blue-green>22)&(blue>85)).mean()>.58
+        if replay_visible and (passive or self._stage in ('table','unknown')):
             boxes.extend([(1914,1255,105,38),(1914,1255,135,30)])
         results=self._fixed_words(img,boxes)
         if len(results)!=len(boxes) or any(conf<.90 for _,conf in results[:2]):return []
@@ -308,15 +360,11 @@ class Lobby:
         if room!='银之间'+self.mode or header!='终局':return []
         # Verify the blue replay button in two independent crops next to
         # the gold confirm button. Avoid a full-page OCR timeout at 720p.
-        if (len(results)==9 and (passive or self.confirmed)
+        if (len(results)==9
                 and all(_norm(t)=='再来一场' and p>=.90 for t,p in results[7:])):
-            cx,cy=round(w/2+634*k),round(1255*k)
-            dx,dy=round(134*k),round(40*k)
-            blue,green,red=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
-            if ((blue-red>42)&(blue-green>22)&(blue>85)).mean()>.58:
-                return [_Word(room,1.,round(274*k),round(267*k),True),
-                        _Word(header,1.,w//2,round(108*k),True),
-                        _Word('再来一场',1.,cx,cy,True)]
+            return [_Word(room,1.,round(274*k),round(267*k),True),
+                    _Word(header,1.,w//2,round(108*k),True),
+                    _Word('再来一场',1.,cx,cy,True)]
         progress_ok=False
         if re.fullmatch(r'\d{1,5}/[1-9]\d{2,4}',progress):
             confidence=results[2][1]
@@ -343,7 +391,7 @@ class Lobby:
         """Read-only match boundary. Never interpret a hand result as a match."""
         if not _valid(img):return None
         try:
-            if self._finish_page(img,passive=True) or self._rematch(img):
+            if self._reward_page(img) or self._finish_page(img,passive=True) or self._rematch(img):
                 return '终局'
             # Each supported menu requires its full set of matching glyphs.
             # A generic OCR occurrence of 确认, 结算 or 流局 is insufficient.
@@ -358,6 +406,10 @@ class Lobby:
 
     def _words(self, img):
         h,w = img.shape[:2]
+        reward=self._reward_page(img)
+        if reward:
+            return [_Word('银之间'+self.mode,1.,w//4,h//5,True),
+                    _Word('终局',1.,w//2,h//12,True),_Word('获得奖励',1.,*reward,True)]
         finish=self._finish_page(img)
         if finish:return finish
         labels = _layout(img)
@@ -410,6 +462,15 @@ class Lobby:
 
         replay = pick(_REPLAY, top=.50, bottom=.98)
         back = pick(_RETURN, top=.50, bottom=.98)
+        if '获得奖励' in labels:
+            blank=pick({'获得奖励'},left=.48,top=.63,bottom=.66)
+            if (labels=={'终局','银之间'+self.mode,'获得奖励'} and len(words)==3
+                    and all(v.anchored for v in words) and blank and blank.x<=.52*w):
+                return REWARD_ACTION,blank,'table'
+            return '等待明确的对局结算',None,None
+        if (replay and labels=={'终局','银之间'+self.mode,'再来一场'} and len(words)==3
+                and all(v.anchored for v in words) and replay.y>.88*h and replay.x>.66*w):
+            return '银之间'+self.mode+' · 再来一场',replay,'queue'
         stage=labels & {'最终顺位','段位分'}
         if (len(stage)==1 and labels=={'终局','银之间'+self.mode,'确认'}|stage
                 and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
@@ -504,6 +565,8 @@ class Lobby:
         self._prior = self._stage, self._entered, self._verified
         self._last = key, now
         self._stage, self._entered = following, now
+        if label==REWARD_ACTION:
+            self._verified=now
         if following != 'table':
             self._verified = None
         return label, (target.x, target.y)
