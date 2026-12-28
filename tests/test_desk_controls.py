@@ -1,0 +1,163 @@
+"""Isolated controls, no production reader thread, host, input or status writes."""
+import ctypes as C
+import json
+import time
+import unittest
+from unittest.mock import patch
+import app
+from PyQt5 import sip
+
+
+class Fixture(app.Window):
+    def setWindowTitle(self, _):
+        super().setWindowTitle('RiichiDesk isolated controls fixture')
+
+
+class DeskControls(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt=app.QApplication.instance() or app.QApplication(['desk-test'])
+
+    def setUp(self):
+        self.host=(321,203,4.)
+        for name,target in (
+                ('identity',patch('table_link.table_id',return_value=self.host)),
+                ('alive',patch('table_link.host_alive',return_value=False)),
+                ('launch',patch('table_link.open_table',return_value=True)),
+                ('parked',patch('table_link.parked',return_value=False)),
+                ('render',patch('table_link.keep_rendering')),
+                ('f8',patch.object(C.windll.user32,'GetAsyncKeyState',return_value=0)),
+                ('reader_start',patch.object(app.Reader,'start')),
+                ('writer',patch('app.Writer'))):
+            setattr(self,name,target.start())
+            self.addCleanup(target.stop)
+        self.w=Fixture()
+        self.w.timer.stop()
+        self.w.watch.stop()
+        self.w.setAttribute(app.Qt.WA_DontShowOnScreen,True)
+        self.w.writer.folder=app.ROOT/'live'/'verify'
+
+    def tearDown(self):
+        self.w.reader.finish()
+        if self.w.opener:self.w.opener.wait(2000)
+        sip.delete(self.w)
+
+    def latest(self):
+        return json.loads(self.w.writer.put.call_args.args[1])
+
+    def complete_open(self):
+        self.assertTrue(self.w.opener.wait(2000))
+        self.qt.processEvents()
+        self.assertIsNone(self.w.opener)
+        self.assertTrue(self.w.host_btn.isEnabled())
+
+    def test_toggle_preserves_same_task_and_pending_action(self):
+        w=self.w
+        self.assertFalse(w.finish_btn.isEnabled())
+        w.auto_btn.click()
+        session=w.auto
+        task=w.reader.task
+        self.assertEqual(session.target,self.host)
+        session.pending=('riichi','1m',time.monotonic()+1)
+        for expected in (True,False,True):
+            w.finish_btn.click()
+            self.assertIs(task,w.reader.task)
+            self.assertIs(w.auto,session)
+            self.assertFalse(session.stopped.is_set())
+            self.assertEqual(w.finish_btn.isChecked(),expected)
+            self.assertEqual(self.latest()['finish_after'],expected)
+            self.assertEqual(session.pending[1],'1m')
+        session.status='本场已结束 · 自动打麻将已停止'
+        session.stopped.set()
+        session.finished.set()
+        w.poll_auto()
+        self.assertIsNone(w.auto)
+        self.assertEqual(w.src,'实时')
+        self.assertIsNone(w.reader.task[4])
+        self.assertFalse(self.latest()['enabled'] or self.latest()['finish_after'])
+        self.assertEqual(self.latest()['status'],session.status)
+        self.assertFalse(w.finish_btn.isChecked() or w.finish_btn.isEnabled())
+        w.auto_btn.click()
+        self.assertFalse(w.auto.finish_after.is_set())
+        self.assertIsNot(w.auto,session)
+        self.launch.assert_not_called()
+
+    def test_f8_stops_even_when_armed(self):
+        self.w.auto_btn.click()
+        s=self.w.auto
+        self.w.finish_btn.click()
+        self.f8.return_value=0x8000
+        self.w.poll_auto()
+        self.assertTrue(s.stopped.is_set())
+        self.assertIsNone(self.w.auto)
+        self.assertFalse(self.latest()['enabled'])
+
+    def test_explicit_open_is_single_and_does_not_start_play(self):
+        self.w.host_btn.click()
+        self.w.host_btn.click()
+        self.complete_open()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.w.auto)
+        self.assertEqual(self.w.src,'暂停')
+
+    def test_f8_while_starting_does_not_dispatch_late(self):
+        self.identity.return_value=None
+        self.w.auto_btn.click()
+        self.assertTrue(self.w.start_when_ready)
+        self.f8.return_value=0x8000
+        self.w.poll_auto()
+        self.identity.return_value=self.host
+        self.complete_open()
+        self.assertIsNone(self.w.auto)
+        self.assertIsNone(self.w.reader.task[4])
+
+    def test_auto_after_start_is_bound_to_new_identity(self):
+        self.identity.return_value=None
+        self.w.auto_btn.click()
+        self.identity.return_value=self.host
+        self.complete_open()
+        self.assertEqual(self.w.auto.target,self.host)
+        self.w.finish_btn.click()
+        prior=self.w.auto
+        self.identity.return_value=(321,204,6.)
+        self.w.host_btn.click()
+        self.complete_open()
+        self.assertTrue(prior.stopped.is_set())
+        self.assertFalse(self.latest()['enabled'])
+        self.assertIn('更换',self.latest()['status'])
+
+    def test_absent_window_resets_auto_but_background_does_not(self):
+        self.w.auto_btn.click()
+        self.parked.return_value=True
+        self.w.check_age()
+        self.assertEqual(self.w.bg_btn.text(),'显示牌桌')
+        self.assertIsNotNone(self.w.auto)
+        self.identity.return_value=None
+        self.w.check_age()
+        self.w.host_missing_since-=2
+        self.alive.return_value=True
+        self.w.check_age()
+        self.assertIsNotNone(self.w.auto)
+        self.alive.return_value=False
+        self.w.check_age()
+        self.assertIsNone(self.w.auto)
+        self.assertFalse(self.latest()['enabled'])
+        self.launch.assert_not_called()
+
+    def test_launch_error_visible_and_can_retry(self):
+        self.identity.return_value=None
+        self.launch.side_effect=RuntimeError('启动超时')
+        self.w.auto_btn.click()
+        self.complete_open()
+        self.assertIn('启动超时',self.w.auto_note.text())
+        self.assertIsNone(self.w.auto)
+        self.assertFalse(self.w.start_when_ready)
+        self.launch.side_effect=None
+        self.identity.return_value=self.host
+        self.w.host_btn.click()
+        self.complete_open()
+        self.assertIsNone(self.w.auto)
+        self.assertEqual(self.launch.call_count,2)
+
+
+if __name__=='__main__':unittest.main()

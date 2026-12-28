@@ -1,0 +1,471 @@
+"""Local decision-to-window adapter. Only a live session can issue input.
+
+No cursor positioning, foreground activation, game memory or network access.
+Every action is gated on the same visible client and a new observation.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+from time import monotonic
+import threading
+
+import cv2
+from table_link import table_id,send_local
+from engine import title
+from actions import abort_choice
+from lobby import Lobby
+
+AFTER_SKIP_SECONDS = .80
+WINS=('自摸','荣和')
+
+
+def retry_delay(label,n):
+    """Time after the last accepted local input, in seconds."""
+    if label.startswith(('切','立直切')):
+        return (.35,.70,1.,1.25)[min(n,3)]
+    if label in WINS:return .65 if n==0 else 1.
+    return 1.05 if n==0 else 1.85
+
+
+def retry_point(point,attempt,height):
+    # Repeated identical hover positions may leave a tile unselected.
+    # Remain well inside the same tile, including when it is raised.
+    if attempt<2:return point
+    dx,dy=((-1,1),(1,1),(0,-1),(0,0))[(attempt-2)%4]
+    step=max(2,round(height*.007))
+    return point[0]+dx*step,point[1]+dy*step
+
+
+def client_id(grab, point=None):
+    """Accept only the dedicated Qt host, independent of desktop z-order."""
+    hwnd = grab.hwnd
+    if not hwnd or not grab.rect:
+        return None
+    u = C.windll.user32
+    h = W.HWND(hwnd)
+    ident=table_id()
+    if not ident or ident[0]!=hwnd:return None
+    r, origin = W.RECT(), W.POINT()
+    if (not u.IsWindowVisible(h) or u.IsIconic(h) or not u.IsWindowEnabled(h)
+            or not u.GetClientRect(h,C.byref(r)) or not u.ClientToScreen(h,C.byref(origin))
+            or (origin.x,origin.y,r.right,r.bottom) != grab.rect):
+        return None
+    if point:
+        x,y = point
+        if not 0<x<r.right or not 0<y<r.bottom:
+            return None
+    return ident
+
+
+def plan(b,report):
+    """Pick an action only if the visual and legal sets agree."""
+    buttons=getattr(b,'_buttons',{})
+    points=getattr(b,'_hand_points',[])
+    # The client can award situational wins missing from a static score.
+    for win in ('自摸','荣和'):
+        raw=getattr(b,'_raw_buttons',{})
+        if win in raw and '跳过' in raw:
+            loc=getattr(b,'_candidate_points',{}).get(win)
+            if loc:return win,loc,None
+    if (b.warnings or b.check() or b.missing or report.get('error') or len(points)!=len(b.hand)
+            or not b.indicators or not b.kyoku or b.left<0):
+        return '等待读清手牌、风位与余牌',None,None
+    if '自摸' in buttons and report.get('win'):
+        return '自摸',buttons['自摸'],None
+    if report.get('win'):return '等待自摸按钮',None,None
+    choices=report.get('options',[])
+    for c in choices:
+        if c['action']=='荣和':
+            return '荣和' if '荣和' in buttons else '等待荣和按钮',buttons.get('荣和'),None
+    if b.incoming>0:
+        if '跳过' not in buttons or b._own_turn or len(buttons)<2:
+            return '等待鸣牌按钮',None,None
+        for c in choices:
+            op=c['action']
+            button='杠' if op.endswith('杠') else op
+            if button not in buttons:continue
+            # Multiple chi / aka choices need a separate combination picker.
+            # Until a unique group is visible use the best unambiguous move.
+            if sum(x['action']==op for x in choices)>1:continue
+            return c['label'],buttons[button],None
+        return '等待合法操作',None,None
+    if len(b.hand)%3!=2 or not b._own_turn:
+        return '等待轮到自己',None,None
+    if getattr(b,'_prompt',False) and len(buttons)<2:
+        return '等待识别操作提示',None,None
+    if '流局' in buttons and '跳过' in buttons:
+        if abort_choice(b):
+            return '九种九牌 · 流局',buttons['流局'],None
+        return '跳过流局',buttons['跳过'],None
+    if b.riichi[0] and not buttons:
+        return '已立直，等待客户端摸切',None,None
+    for c in choices:
+        op=c['action']
+        if op=='立直':
+            if '立直' in buttons:return c['label'],buttons['立直'],c['discard']
+        elif op.endswith('杠'):
+            if '杠' in buttons and sum(x['action'].endswith('杠') for x in choices)==1:
+                return c['label'],buttons['杠'],None
+        elif op=='切牌':
+            if '跳过' in buttons:return '跳过操作提示',buttons['跳过'],None
+            indexes=[i for i,t in enumerate(b.hand) if t==c['discard']]
+            if indexes:return c['label'],points[indexes[-1]],None
+    return '等待明确的操作',None,None
+
+
+class Session:
+    def __init__(self,mode,log=None):
+        self.lobby=Lobby(mode)
+        self.log=log
+        self.river_check=None
+        self.stopped=threading.Event()
+        self.finish_after=threading.Event()
+        self.finished=threading.Event()
+        self._menu_gate=threading.Lock()
+        self._menu_epoch=self._lobby_epoch=0
+        self._end_candidate=None
+        self._end_checked=-100.
+        self.target=None
+        self.geometry=None
+        self.verified_at=-100.
+        self.last_board_at=-100.
+        self.pair=self.last=self.pending=None
+        self.last_at=self.lobby_at=0.
+        self.last_point=None
+        self.retries=0
+        self.status='等待识别银之间 · '+mode
+        self.count=self.confirmations=0
+        self.awaiting=None
+        self.last_feedback=''
+        self.unreadable=None
+        self.skip_visible=False
+        self.settle_until=0.
+        self.prompt_number=0
+
+    def settling(self,prompt,now):
+        """Start the grace period when Skip vanishes, not on mouse down."""
+        if self.skip_visible and not prompt:
+            self.skip_visible=False
+            self.settle_until=now+AFTER_SKIP_SECONDS
+            self.prompt_number+=1
+            self.pair=self.unreadable=None
+        if now<self.settle_until:
+            self.status='已跳过，等待新手牌稳定'
+            self.pair=self.unreadable=None
+            return True
+        return False
+
+    def fast_win(self,grab,img):
+        """A confirmed room can have a legal win even during hand animation."""
+        # Final results may leave a fully readable hand behind the overlay.
+        if self.finish_after.is_set() and self._check_finish(grab,img):return True
+        if (not self.lobby.confirmed or self.stopped.is_set()
+                or monotonic()-self.verified_at>40):return False
+        from table_targets import prompt_fallback
+        name,point=prompt_fallback(img)
+        if name not in WINS or not point:
+            if self.unreadable and self.unreadable[0][1] in WINS:self.unreadable=None
+            return False
+        self.pending=self.pair=None
+        return self.fallback(grab,img,(name,point))
+
+    def fallback(self,grab,img,observed=None):
+        # Never call from a guessed offer. Only an explicitly recognized
+        # win or skip can proceed when the hand cannot be reconstructed.
+        if not self.lobby.confirmed or not self.bind(grab):return False
+        from table_targets import prompt_fallback
+        name,point=observed or prompt_fallback(img)
+        if not point:
+            self.unreadable=None
+            return False
+        now=monotonic()
+        if name=='跳过' and self.settling(True,now):return True
+        # Identical skip banners may be offered on successive discards.
+        # Only an observed release starts a new retry budget.
+        key=('提示',name,point,self.prompt_number)
+        prev=self.unreadable
+        self.unreadable=(key,now)
+        if prev and prev[0]==key and now-prev[1]<1.8:
+            if self.send(grab,img,point,name,key) and self.log:
+                self.log.sent(None,None,name,self.last_point,self.retries)
+        else:self.status='复核操作提示 · '+name
+        return True
+
+    def check_discard(self,current=None,*,flush=False):
+        """The hand shrinks a few frames before the river tile lands."""
+        if self.river_check is None:return
+        label,old,deadline,seen=self.river_check
+        now=monotonic()
+        river=tuple(current.rivers[0]) if current else ()
+        eligible=(current is not None and len(river)==len(old)+1 and river[:-1]==old
+                  and not current.warnings and not current.missing and not current.check()
+                  and not any('待校对' in note or '自家牌河' in note or '自家第' in note
+                              for note in current.notes))
+        if eligible and seen==river:
+            self.log.observed(label,current)
+            self.river_check=None
+        elif flush or now>=deadline:
+            self.log.observed(label,None)
+            self.river_check=None
+        else:
+            self.river_check=(label,old,deadline,river if eligible else None)
+
+    def receipt(self,current=None,screen=None):
+        self.check_discard(current)
+        if self.awaiting is None:return
+        label,sent,hand,rivers,buttons,crop,p=self.awaiting
+        if monotonic()-sent<.20:return
+        changed=False
+        if current is not None and hand:
+            changed=(tuple(current.hand)!=hand or tuple(current.rivers[0])!=rivers
+                     or (buttons and not getattr(current,'_prompt',False)))
+        if not hand and screen is not None and screen.shape[:2]==p:
+            small=cv2.resize(screen,(160,90),interpolation=cv2.INTER_AREA)
+            changed=cv2.absdiff(crop,small).mean()>22
+        if label.startswith('跳过') and current is not None:
+            changed=not getattr(current,'_prompt',False)
+        if changed:
+            self.confirmations+=1
+            self.last_feedback='画面已变 · '+label
+            self.awaiting=None
+            if self.log:
+                if hand and label.startswith(('切','立直')):
+                    self.river_check=(label,rivers,monotonic()+2.6,None)
+                    self.check_discard(current)
+                else:self.log.observed(label,current)
+        elif monotonic()-sent>2.6:
+            self.last_feedback='未确认 · '+label
+
+
+    def stop(self):
+        self.stopped.set()
+
+    def set_finish_after(self,enabled):
+        """Toggle once per UI request. A stopped session cannot resume."""
+        with self._menu_gate:
+            if self.stopped.is_set():return False
+            if bool(enabled)!=self.finish_after.is_set():
+                self._menu_epoch+=1
+                self._end_candidate=None
+                self._end_checked=-100.
+                if enabled:self.finish_after.set()
+                else:self.finish_after.clear()
+            return True
+
+    def _check_finish(self,grab,img):
+        """Two distinct, timely observations on the same bound client."""
+        with self._menu_gate:
+            if self.stopped.is_set():return True
+            if not self.finish_after.is_set():return False
+            epoch=self._menu_epoch
+            now=monotonic()
+            if now-self._end_checked<.45:return self._end_candidate is not None
+            self._end_checked=now
+        # OCR runs outside the lock so the UI can cancel while it is running.
+        marker=self.lobby.finish_marker(img,include_lobby=now-self.last_board_at>=1.6)
+        if marker and not self.bind(grab):marker=None
+        with self._menu_gate:
+            if self.stopped.is_set() or epoch!=self._menu_epoch:return True
+            if not marker or monotonic()-now>5.:
+                self._end_candidate=None
+                return False
+            key=(marker,self.target,self.geometry,img.shape)
+            old=self._end_candidate
+            self._end_candidate=(key,now)
+            if not old or key!=old[0] or now-old[1]>8.:
+                self.status='已识别'+marker+'，等待第二帧确认'
+                return True
+            self.status=('本场已结束' if marker=='终局' else '已在大厅')+' · 自动打麻将已停止'
+            self.stopped.set()
+            self.finished.set()
+            return True
+
+    def bind(self,grab):
+        if self.stopped.is_set():return False
+        ident=client_id(grab)
+        if not ident or self.stopped.is_set():
+            self.status='未找到可见的雀魂客户端'
+            return False
+        if self.target is None:self.target=ident
+        if ident!=self.target:
+            self.status='客户端已变更，请重新启用'
+            return False
+        geometry=(grab.rect,getattr(grab,'offset',(0,0)))
+        if geometry!=self.geometry:
+            if self.geometry is not None:
+                self.pair=self.unreadable=self.pending=None
+            self.geometry=geometry
+        return True
+
+    def send(self,grab,img,point,label,key,model=None,*,menu_epoch=None):
+        if not point or self.stopped.is_set():return False
+        menu=key[0]=='菜单'
+        if menu:
+            with self._menu_gate:
+                if menu_epoch is None:menu_epoch=self._menu_epoch
+                if self.finish_after.is_set() or menu_epoch!=self._menu_epoch:return False
+        now=monotonic()
+        skipping=label.startswith('跳过')
+        same_offer=self.skip_visible and skipping
+        repeat=same_offer or (not skipping and key==self.last)
+        if repeat and key[0]=='菜单' and self.retries>=1:
+            self.status='等待菜单变化 · '+label
+            return False
+        if repeat and now-self.last_at<retry_delay(label,self.retries):
+            self.status='等待画面变化 · '+label
+            return False
+        if now-self.last_at<.35:return False
+        rect=grab.rect
+        origin=getattr(grab,'offset',(0,0))
+        current=grab.frame()
+        def client_point():
+            return point[0]+origin[0],point[1]+origin[1]
+        def ok():
+            return (not self.stopped.is_set() and grab.rect==rect
+                    and getattr(grab,'offset',(0,0))==origin
+                    and 0<point[0]<img.shape[1] and 0<point[1]<img.shape[0]
+                    and self.target is not None and client_id(grab,client_point())==self.target)
+        if not ok() or img.shape!=current.shape:
+            self.status='窗口变化，重新识别'
+            return False
+        if key[0]!='菜单':
+            # The skip slot is unchanged when a chi/pon offer changes to
+            # a win. Recheck the whole banner row, not only the tap pixel.
+            from table_targets import prompt_fallback
+            fresh,dest=prompt_fallback(current)
+            if label in WINS:
+                if fresh not in WINS or not dest or max(abs(x-y) for x,y in zip(point,dest))>12:
+                    self.status='和牌提示已变化，重新识别'
+                    return False
+            elif fresh in WINS:
+                self.status='检测到和牌，停止上一步操作'
+                return False
+            elif repeat and skipping and (fresh!='跳过' or not dest
+                    or max(abs(x-y) for x,y in zip(point,dest))>12):
+                self.status='跳过提示已变化，重新识别'
+                return False
+            elif repeat and label.startswith('切') and model is not None:
+                from table_targets import verify_discard
+                if not verify_discard(current,key,point,model):
+                    self.pair=None
+                    self.status='手牌或轮次变化，取消重试'
+                    return False
+        attempt=self.retries+1 if repeat else 0
+        if label.startswith(('切','立直切')) or label in WINS or skipping:
+            point=retry_point(point,attempt,img.shape[0])
+        x,y=point
+        radius=max(12,img.shape[0]//32)
+        crop=(slice(max(0,y-radius),y+radius),slice(max(0,x-radius),x+radius))
+        if label not in WINS and cv2.absdiff(img[crop],current[crop]).mean()>12:
+            self.status='目标移动，重新识别'
+            return False
+        # All inference, fresh-frame checks and retry offsets use canvas
+        # coordinates. Translate exactly once at the Qt client boundary.
+        ready=ok()
+        if menu:
+            # Include the actual menu dispatch in the toggle's critical section.
+            # A toggle followed immediately by cancellation still revokes
+            # proposals from the previous epoch, even after a fresh capture.
+            with self._menu_gate:
+                if (self.finish_after.is_set() or self.stopped.is_set()
+                        or menu_epoch!=self._menu_epoch):return False
+                sent=ready and send_local(grab.hwnd,client_point(),rect[2:])
+        else:
+            sent=ready and not self.stopped.is_set() and send_local(grab.hwnd,client_point(),rect[2:])
+        if not sent:
+            self.status='窗口消息未送达'
+            return False
+        self.check_discard(flush=True)
+        self.count+=1
+        self.retries=attempt
+        self.last_point=client_point()
+        # A new attempt always needs two fresh observations. There is no
+        # queued click that could be delivered after the turn has passed.
+        self.pair=self.unreadable=None
+        if skipping:
+            self.skip_visible=True
+        self.last=key
+        self.last_at=monotonic()
+        self.status=('已发送 · ' if not attempt else f'重新确认后第 {attempt} 次重试 · ')+label
+        if key[0] in ('菜单','提示'):
+            self.awaiting=(label,self.last_at,(),(),(),cv2.resize(img,(160,90),interpolation=cv2.INTER_AREA),img.shape[:2])
+        elif key[0]!='立直选牌':
+            self.awaiting=(label,self.last_at,key[5],key[7][0],key[9],None,None)
+        return True
+
+    def followup(self,grab,img,model):
+        """Never click the pre-declaration discard coordinate blindly."""
+        if not self.pending:return False
+        before,discard,deadline=self.pending
+        if monotonic()>deadline:
+            self.pending=None
+            self.status='立直选牌未确认，重新读桌'
+            return False
+        from table_targets import riichi_point
+        point=riichi_point(img,before,discard,model)
+        self.status='等待立直可切牌亮起'
+        if point:
+            self.send(grab,img,point,'立直切'+title(discard),('立直选牌',before.signature()))
+        if self.last and self.last[0]=='立直选牌' and not point and monotonic()-self.last_at>.34:
+            self.pending=None
+        return True
+
+    def table(self,grab,img,b,report,model=None,*,prime=False):
+        # A preview never posts input, acknowledges a previous click, or
+        # combines with a stale observation. The next full read must agree.
+        if prime:self.pair=None
+        now=monotonic()
+        if not self.bind(grab):return
+        if b.kyoku and b.left>=0 and b.indicators:self.last_board_at=now
+        if not prime:self.receipt(b,img)
+        if self.settling(getattr(b,'_prompt',False),now):return
+        if not self.lobby.confirmed or now-self.verified_at>40:
+            if now-self.verified_at<1.3:return
+            self.verified_at=now
+            inset=max(0,round((img.shape[1]-img.shape[0]*16/9)/2))
+            if not self.lobby.note_table(img) and not (inset and self.lobby.note_table(img[:,inset:img.shape[1]-inset])):
+                self.status='等待确认银之间 · '+self.lobby.mode
+                return
+        label,point,discard=plan(b,report)
+        self.status=label
+        if not point:
+            self.pair=None
+            if not prime and getattr(b,'_prompt',False):self.fallback(grab,img)
+            return
+        self.unreadable=None
+        key=(b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand),b.incoming,tuple(map(tuple,b.rivers)),
+             tuple(b.riichi),tuple(sorted(b._buttons)),label)
+        old=self.pair
+        self.pair=(key,point,now)
+        if (prime or not old or key!=old[0] or now-old[2]>2.5
+                or max(abs(x-y) for x,y in zip(old[1],point))>12):
+            self.status='复核 · '+label
+            return
+        if self.send(grab,img,point,label,key,model):
+            if self.log:self.log.sent(b,report,label,self.last_point,self.retries)
+            if discard:self.pending=(b,discard,monotonic()+4.5)
+
+    def menu(self,grab,img):
+        with self._menu_gate:
+            if self.stopped.is_set():return
+            epoch=self._menu_epoch
+            armed=self.finish_after.is_set()
+        self.pair=None
+        if not self.bind(grab) or monotonic()-self.lobby_at<.65:return
+        if armed and self._check_finish(grab,img):return
+        if self.fallback(grab,img):return
+        # An animated discard can hide a tile for a frame. Do not stall the
+        # reader with whole-page OCR on the way to the next draw.
+        if self.lobby.confirmed and monotonic()-self.last_board_at<1.6:
+            self.status='等待牌桌动画结束'
+            return
+        self.lobby_at=monotonic()
+        self.receipt(screen=img)
+        if armed:
+            self.status='等待本场终局 · 不再匹配'
+            return
+        if self._lobby_epoch!=epoch:
+            self.lobby.reset_candidate()
+            self._lobby_epoch=epoch
+        self.status,point=self.lobby.observe(img)
+        if point and not self.send(grab,img,point,self.status,('菜单',self.status),menu_epoch=epoch):
+            self.lobby.not_sent()

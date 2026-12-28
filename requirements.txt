@@ -1,0 +1,11 @@
+# Windows x64, Python 3.12. RapidOCR 1.4.4 requires Python <3.13.
+numpy>=1.26,<2
+opencv-python==4.11.0.86
+PyQt5==5.15.10
+PyQtWebEngine==5.15.6
+psutil>=5.9,<8
+mahjong==1.4.0
+xiangting==7.0.1
+mss==10.1.0
+onnxruntime==1.22.0
+rapidocr-onnxruntime==1.4.4

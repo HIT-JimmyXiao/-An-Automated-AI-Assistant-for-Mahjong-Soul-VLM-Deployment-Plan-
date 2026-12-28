@@ -1,0 +1,3 @@
+# CUDA decision search. Keep one ONNX Runtime installation for vision and OCR.
+-r requirements.txt
+nvidia-cuda-nvrtc-cu12==12.4.127

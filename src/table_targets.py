@@ -1,0 +1,279 @@
+"""Map verified table detections to client pixels. No input or window control.
+
+The normalised camera is 2560 x 1369. Points are properties of a single frame
+and must never be re-used blindly after drawing, calling or resizing.
+"""
+import cv2
+import numpy as np
+
+from actions import own_kans, reactions
+from engine import Board, INDEX, counts, waits
+
+
+def _map(src, edge, x, y):
+    height, width = src.shape[:2]
+    px, py = round((x - edge) * width / round(width * 1369 / height)), round(y * height / 1369)
+    return (px, py) if 0 <= px < width and 0 <= py < height else None
+
+
+def own_turn(a):
+    """The gold bar next to the bottom score, independent of the 14th tile."""
+    blue, green, red = cv2.split(a[632:645, 1230:1330])
+    # Under the countdown pulse the marker fades almost to gray, but still
+    # has red above blue across its entire width. Inactive bars are blue-gray.
+    return bool(np.mean((red > 116) & (green > 93) & (cv2.subtract(red, blue) > 9)) > .56)
+
+
+# A 14x8 summary of light strokes in the two observed Traditional Chinese
+# "跳過" fonts. Unity/WebGL and the Windows client use different glyphs.
+_SKIP_SHAPES = (np.array([
+    (0, 0, 0x1810, 0x141c, 0x165c, 0x1124, 0x011c, 0),
+    (0, 0x0a04, 0x0f0e, 0x1f22, 0x0f26, 0x1b26, 0x0102, 0),
+])[:, :, None] >> np.arange(13, -1, -1)) & 1
+
+_DRAW_SHAPE = (np.array((0, 0x0c18, 0x0c38, 0x2c1c, 0x2c74, 0x7d3c, 0, 0))
+               [:, None] >> np.arange(15, -1, -1)) & 1
+_WIN_SHAPE = (np.array((0,0,0x0300,0x0f00,0x0378,0x07f8,0x0fd8,0x0578,0,0,0,0))
+              [:,None] >> np.arange(15,-1,-1)) & 1
+
+
+def _win_banner(a,x):
+    """The WebGL 和 has gold letters and a red base with equal B and G."""
+    b,g,r=cv2.split(a[980:1097,x-122:x+122].astype(np.int16))
+    base=(r-b>65)&(r-g>52)&(abs(g-b)<18)
+    if base[-27:].mean()<.43 or base.sum()<6300:return False
+    b,g,r=cv2.split(a[955:1091,x-96:x+96].astype(np.int16))
+    ink=(r>202)&(g>108)&(r-b>83)&(g-b>42)
+    if not 1800<=ink.sum()<=8800:return False
+    bits=cv2.resize(ink.astype(np.uint8)*255,(16,12),interpolation=cv2.INTER_AREA)>81
+    return np.count_nonzero(bits!=_WIN_SHAPE)<=18
+
+
+def _skip(a, x):
+    # Test the banner backing AND the arrangement of light writing. Animating
+    # hands and sleeves have similar totals of dark, skin and white pixels.
+    blue, green, red = cv2.split(a[970:1090, x-105:x+105].astype(np.int16))
+    gray = (red < 105) & (abs(red-blue) < 10) & (abs(green-blue) < 10)
+    if gray[-32:].mean() < .38:
+        return False
+    light = (blue > 126) & (green > 161) & (red > 115) & (green+red+blue > 464)
+    bits = cv2.resize(light.astype(np.uint8)*255, (14, 8), interpolation=cv2.INTER_AREA) > 85
+    err = np.count_nonzero(bits != _SKIP_SHAPES, axis=(1, 2))
+    return bool(err.min() <= 14 and 12 <= bits.sum() <= 45)
+
+
+def _action(a, x, full):
+    # Fixed spacing from the skip banner. Each action needs both high-contrast
+    # text in the upper half and a solid backing in the expected hue.
+    B, G, R = cv2.split(a[980:1097, x-122:x+122].astype(np.int16))
+    # The first-turn abort button is mauve. Its two pale glyphs are dimmer
+    # than the other buttons. Require both their layout and the backing,
+    # not just a purple hue also shared by the single-character kan button.
+    if abs(x - 1347) <= 6:
+        mauve = (B-G > 22) & (R-G > 22) & (abs(B-R) < 20) & (B > 88)
+        if mauve[-24:].mean() > .45 and mauve.sum() > 5800:
+            blue, green, red = cv2.split(a[965:1093, x-112:x+112])
+            strokes = ((blue > 155) & (red > 143) & (green > 121)).astype(np.uint8)
+            bits = cv2.resize(strokes*255, (16, 8), interpolation=cv2.INTER_AREA) > 80
+            if (min(strokes[:, :112].sum(), strokes[:, 112:].sum()) > 1350
+                    and np.count_nonzero(bits != _DRAW_SHAPE) <= 15):
+                return '流局'
+    ink = (B > 115) & (G > 153) & (R > 104) & (B+G+R > 458)
+    if ink[:96, 30:-30].sum() < 1080:
+        return None
+    chi = (G-B > 10) & (G-R > 27) & (G > 53) & (B < 90) & (R < 55)
+    scores = {
+        '吃': min(chi.sum()/4750, chi[:70].sum()/1150, chi[-27:].sum()/2750),
+        '碰': ((B-G > 24) & (B-R > 62) & (B > 100) & (R < 90)).sum()/6600,
+        '杠': ((B-G > 35) & (R-G > 28) & (B-R > 8) & (B > 95)).sum()/4400,
+        '立直': ((R-B > 90) & (R-G > 52) & (G-B > 15)).sum()/5900,
+        '自摸' if full else '荣和': ((R-B > 40) & (R-G > 61) & (B-G > 9)).sum()/4800,
+    }
+    first, second = sorted(scores, key=scores.get, reverse=True)[:2]
+    if scores[first] < 1 or scores[first] < 1.32 * scores[second]:
+        return None
+    return first
+
+
+def buttons(a, full):
+    """Find all distinct, contiguous, confidently identified action banners."""
+    # On WebGL rounding and dynamic resolution move the text by a few pixels.
+    shift = next((s for s in (0, -6, 6, -10, 10) if _skip(a, 1715+s)), None)
+    if shift is None:
+        return {}
+    out = {'跳过': (1715+shift, 1050)}
+    # Check every slot before parsing optional adjacent calls. A missing
+    # chi/pon label must never cause a visible win to become a pass.
+    for x in (1347,980,613):
+        if any(_win_banner(a,x+s) for s in dict.fromkeys((shift,0,-6,6))):
+            out['自摸' if full else '荣和']=(x+shift,1050)
+            return out
+    for center in (1347, 980, 613):
+        x = center+shift
+        action = _action(a, x, full)
+        if not action:
+            break
+        if action in out:
+            # The player's avatar lies under the third slot. Never replace two
+            # distinct, already confirmed actions with that duplicate.
+            if center == 613:
+                break
+            return {'跳过': out['跳过']}
+        out[action] = (x, 1050)
+        if action == '流局':
+            break
+    return out
+
+
+def prompt_fallback(src):
+    """Resolve only an unambiguous win/skip pair on a confirmed table frame.
+
+    No hand detection is needed. The caller is still responsible for checking
+    room identity and matching a second frame before sending any input.
+    """
+    from vision import normalized, WaitForTable
+    if not isinstance(src, np.ndarray) or src.ndim != 3 or src.shape[2] != 3:
+        return '', None
+    try:
+        a, edge = normalized(src)
+    except WaitForTable:
+        return '', None
+    raw = buttons(a, own_turn(a))
+    if len(raw) < 2:
+        return '', None
+    # Prefer a visible winning action over passing, even if the hand classifier
+    # missed an occluded tile. Unknown colors cannot trigger any action.
+    name = '自摸' if '自摸' in raw else '荣和' if '荣和' in raw else '跳过'
+    dest = _map(src, edge, *raw[name])
+    return (name, dest) if dest else ('', None)
+
+
+def _hand_boxes(details):
+    return sorted(((box, t, p) for area, box, t, p in details if area == 'hand'),
+                  key=lambda v: v[0][0] + v[0][2]/2)
+
+
+def _clear_hand(hand, boxes):
+    if not boxes or hand != [t for box, t, p in boxes]:
+        return False
+    prev = None
+    for j, ((x, y, w, h), tile, prob) in enumerate(boxes):
+        if prob < .78 or not (94 <= w <= 132 and 143 <= h <= 197 and 1099 <= y <= 1198):
+            return False
+        center = x+w/2
+        max_gap = 172 if j == len(boxes)-1 and len(boxes)%3 == 2 else 137
+        if prev is not None and not 105 <= center-prev <= max_gap:
+            return False
+        prev = center
+    return True
+
+
+def attach(src, a, edge, board, details):
+    """Attach non-serialised, frame-local input hints to a visual Board."""
+    b = board
+    b._hand_points, b._buttons = [], {}
+    b._own_turn = own_turn(a)
+    b._client_size = (src.shape[1], src.shape[0])
+    b._candidate_points = {label: _map(src, edge, x, y)
+                           for label, (x, y) in getattr(b, '_raw_buttons', {}).items()}
+    if len(b._candidate_points) >= 2:
+        b._buttons = {k: v for k, v in b._candidate_points.items()
+                      if k in ('跳过', '荣和', '自摸') and v}
+    if b.warnings or b.missing or b.check() or not b.kyoku or not b.indicators:
+        return
+    if '场风待校对' in b.notes or '自风待校对' in b.notes:
+        return
+    boxes = _hand_boxes(details)
+    if not _clear_hand(b.hand, boxes):
+        return
+    points = [_map(src, edge, x+w/2, y+h/2) for (x, y, w, h), _, _ in boxes]
+    if any(p is None for p in points):
+        return
+    b._hand_points = points
+    refresh_buttons(b)
+
+
+def refresh_buttons(b):
+    """Revalidate a visual offer after river history has established its owner."""
+    raw = getattr(b, '_candidate_points', {})
+    if not raw or not getattr(b, '_hand_points', None):
+        return
+    # A visual button only becomes an action if it agrees with the rules and
+    # current seat. An unknown action never gets a coordinate by exclusion.
+    allowed = {'跳过'}
+    if len(b.hand)%3 == 2 and b._own_turn:
+        if '流局' in raw:
+            from actions import kyuushu
+            if kyuushu(b):
+                allowed.add('流局')
+        if not b.riichi[0] and not b.open_hand() and b.left >= 4 and not b.banned:
+            if (not b.scores or b.scores[0] >= 1000) and any(
+                    waits(tuple(counts(b.hand[:j]+b.hand[j+1:])))[0] == 0 for j in range(len(b.hand))):
+                allowed.add('立直')
+        if any(own_kans(b)):
+            allowed.add('杠')
+        shanten, shape = waits(tuple(counts(b.hand[:-1])))
+        if shanten == 0 and INDEX[b.hand[-1]] in shape:
+            allowed.add('自摸')
+    elif b.incoming in (1, 2, 3) and not b._own_turn:
+        for action, _, _, _ in reactions(b):
+            allowed.add('杠' if action.endswith('杠') else action)
+    b._buttons = {label: dest for label, dest in raw.items() if label in allowed and dest}
+
+
+def verify_discard(src,key,point,model):
+    """Re-read the exact live hand and turn before a repeated discard."""
+    from vision import WaitForTable
+    from engine import title
+    try:
+        b=model.read(src,web=True)
+    except WaitForTable:
+        return False
+    if (not b._own_turn or b._prompt or b._raw_buttons or b.warnings or b.check()
+            or not b._hand_points or len(b.hand)%3!=2 or b.missing or b.riichi[0]
+            or (b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand))!=key[:6]
+            or tuple(b.rivers[0])!=key[7][0]):
+        return False
+    slots=[t for p,t in zip(b._hand_points,b.hand)
+           if max(abs(x-y) for x,y in zip(point,p))<=12]
+    return len(slots)==1 and '切'+title(slots[0])==key[-1]
+
+
+def riichi_point(src, before, discard, model):
+    """Confirm the highlighted discard after pressing Riichi.
+
+    The game dims every tile that cannot be discarded. The ordinary hand
+    detector consequently sees only the bright subset. Require the back arrow,
+    unchanged round, turn marker and a fresh tile classification at the same
+    physical hand slot, including the red/ordinary five distinction.
+    """
+    from vision import normalized, read_center, regions
+    points = getattr(before, '_hand_points', ())
+    if (discard not in before.hand or len(points) != len(before.hand)
+            or getattr(before, '_client_size', None) != (src.shape[1], src.shape[0])
+            or '立直' not in getattr(before, '_buttons', {})):
+        return None
+    a, edge = normalized(src)
+    now = Board()
+    read_center(a, now)
+    if now.warnings or not own_turn(a) or (now.seat, now.round, now.kyoku, now.left) != (
+            before.seat, before.round, before.kyoku, before.left):
+        return None
+    B, G, R = cv2.split(a[1013:1133, 1825:1956].astype(np.int16))
+    dark = (B < 82) & (G < 50) & (R < 45) & (B > R+16)
+    golden = (R > 170) & (G > 116) & (R > B+70) & (G > B+24)
+    if dark.mean() < .24 or golden.mean() < .18 or _skip(a, 1715):
+        return None
+    for area, _, (x, y, w, h), _, _ in regions(a, edge):
+        if area != 'hand':
+            continue
+        point = _map(src, edge, x+w/2, y+h/2)
+        if not point:
+            continue
+        slots = [i for i, (px, py) in enumerate(points) if abs(point[0]-px) < src.shape[0]*.022]
+        if len(slots) != 1 or before.hand[slots[0]] != discard:
+            continue
+        name, probability = model.predict([a[y:y+h, x:x+w]])[0]
+        if name == discard and probability >= .78:
+            return point
+    return None

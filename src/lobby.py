@@ -1,0 +1,515 @@
+"""Read-only Mahjong Soul lobby recognizer. No input, capture or network code.
+
+Use a fresh Lobby per enabled client/session. Pass full, visible BGR client
+frames to note_table on a verified hand, and observe when there is no hand.
+All coordinates refer to the *original* client area. A suggestion is not a
+receipt of execution. The next page must independently show its own labels.
+"""
+from dataclasses import dataclass
+from base64 import b64decode
+from time import monotonic
+import re
+import unicodedata
+
+import cv2
+import numpy as np
+
+
+_CONVERT = str.maketrans({
+    '銀':'银', '銅':'铜', '間':'间', '場':'场', '東':'东', '風':'风', '戰':'战',
+    '賽':'赛', '廳':'厅', '結':'结', '來':'来', '對':'对', '繼':'继', '續':'续',
+    '確':'确', '認':'认', '準':'准', '備':'备', '費':'费', '買':'买', '購':'购',
+    '幣':'币', '點':'点', '儲':'储', '順':'顺', '獎':'奖', '勵':'励',
+    '尋':'寻', '進':'进', '網':'网', '絡':'络', '斷':'断', '線':'线', '門':'门',
+    '錄':'录', '換':'换', '異':'异', '動':'动', '會':'会', '區':'区', '個':'个',
+    '敗':'败', '績':'绩', '總':'总', '終':'终', '達':'达', '啟':'启', '發':'发',
+    '餘':'余', '額':'额', '護':'护', '無':'无', '驗':'验', '證':'证', '碼':'码',
+    '與':'与', '現':'现', '錢':'钱', '裡':'里',
+})
+_ROOMS = {'铜之间', '银之间', '金之间', '玉之间', '王座之间'}
+_HOME = {'友人场','比赛场','大会室','活动场','休闲场','特殊场'}
+_OTHER = (_ROOMS - {'银之间'}) | _HOME
+_MODES = {p+'人'+d+suffix for p in '三四' for d in '东南' for suffix in ('','风','场','风场')}
+_RETURN = {'返回大厅','回到大厅','返回主界面','回到首页','返回首页'}
+_REPLAY = {'再来一场','再来一局','再战一场','再战一次','再次匹配'}
+_FINAL = {'终局','对局结束','对局结果','对局结算','比赛结束','比赛结果','最终成绩','最终顺位',
+          '最终结果','成绩结算','对战结果','段位点','段位分','结算','游戏结束'}
+_BLOCK = ('购买','支付','充值','储值','付费','消费','花费','扣除','勾玉','余额不足','铜币不足','付款',
+          '兑换','是否','取消','确认退出','退出游戏','解散','断线','重新连接','网络异常','登录',
+          '维护','封禁','验证码','匹配失败','段位不足','无法进入','不足以','请先','确认使用')
+
+
+def _norm(text):
+    text = unicodedata.normalize('NFKC', text).translate(_CONVERT)
+    return re.sub(r'[\s·•・.。:：\-—|丨]', '', text)
+
+
+@dataclass(frozen=True)
+class _Word:
+    text: str
+    confidence: float
+    x: int
+    y: int
+    anchored: bool = False
+
+
+# The three calligraphic labels often yield no boxes in PP-OCR. Compare
+# their downsampled white contours together, in client-height coordinates.
+_HOME_SHAPES = (
+    ('段位场',897,201,'AAAAAAAAAAAAAAAAgIAAHADAAf9gA+QBPAFgIASYAnYBfHwJrATTAjvmE2IMoY5/AiRmCUEI/MYzfBGCDGGMEWQgEwyLiBKIQDIY+xAkSECmEVIQIBBbnxbmMG+fsxCc7CAPAJYAQPhAakCWDIBogCyjHvMABwA1NgMAAAAAAgwAAAAAAAAAAAAAAAA='),
+    ('比赛场',897,336,'AAAAMABwAAAAAC/AAAAAEADjQAAAACgHB8GzAAAoB4YD3IAHMAcEAuCABFwLggJ78ATDiwYcd4gMhU8DkPgIEblOIIzjGAmiWReZlxAJNl50EdYgEwBc9BKkIBKAUKQc7EAMYIxMANhAAB8Ew4DwgAAABKCAHwAAAAURAA4AAAADCwAAAAAAAAYAAAA='),
+    ('友人场',897,472,'ABAAAAAP/wAoAAAAAAAAKAAEAAAAAEYADgAAAAOCABEBgAACDgAjAfMAAgIARgLswAMyAIwCeMAMZgGIDjvgDiwHCBD/mAyYHgQI+AQImBBjDIMMCQfw4PGXEBjAcJAz9jAJIFEYNqYgDiCZCGjMYAARhgRAiEAADwAHgPCAAAAAAAAfAAAAAAAABgA='),
+)
+
+
+_WEB_HOME = (
+    ('段位场',897,201,'AAAAAAA6QAAAAAAALoAAOAGAAyiAB8gDeAUlAAWoAmQFTQAJeAS2BcHgN0QJYxjIICREEsMh0Pg2+DMGEccMEkggIhEYDBaIQCIQBZhsEAHMZwsQRCBXHkp7IM8fdzGy8GCPAaYAgLRA1MGkCYPswFXCHPYATYA3JAMAAFIABBgAAAAgAAAAAAAAAAA='),
+    ('比赛场',897,336,'AAAAcABjAAAAAE+ADIAAEANAgHSAACACioJtAAQwAg8FIQAPUASkBVoABVwEigXDgAWFhQYYmkAIjUYnE9DgEbJYQdHPkBnCTig4GAgRfEwMdAsQEwB6K+8aIBSAbhAy1kAMYbIQArBAAB8CGAPsgAAADoQASIAAAA9EAFcAAAAAPABgAAAAAAAAAAA='),
+    ('友人场',897,472,'ABAAAAAPgQAoAAAAAAAAKAAEAAMAAEYACgAOgAOCABEANsACDgAjAy2AAgIARgEhAAMyAIwFzQAMZgEIHEOADiwHCBHLwAyIHgQR0GAImBBjCYfwCUfwYfAYCBjAcJAnAQgJIFEQO3swDiCZCGLaIAARjgRCsEAADwAHg+zAAAAAAQBMgAAAAAAAX4A='),
+)
+
+# Compact binary glyph masks from the application's traditional-Chinese UI.
+# Only the first four rows are fixed. Player counts beneath them are excluded.
+_RANKED = (
+    ('段位场','gold','AAAAAAAAAAAAAAAAAAMEAAAADwAx4DHAEfAKfAeMAZsAxsBwABnwD24ODgHbAObA4+A98A8IBzgHg8DhwDBgO/4N7AMGAf+A/oAmYBv8HHgCbAcewcOAMfAhXAx+A//ACYDM+C/4AfAEB4AAAAYAAAAAAAAA'),
+    ('铜之间','copper','AAAAAAAAAAAAAAAABAAAAACADAAAAHfADg4HAeZAHj8DAeaADucPgeeAHJcfge4AHv4wAcwAHK54AbhAH74/4bhAHrYH47jADAYB46iACD8A4QeAAAAAAAGAAAAAAAAA'),
+    ('银之间','gray','AAAAAAAAAAAAAAAAAAAAAAAAAgAAAHfAAxgGAeTAB7gDAeaAB/gHgeeAD1gfge4AF3g4AcwAB3hgAbBAA14/4ThAB84H4bhACEQB4QAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+    ('金之间','gold','AAAAAAAAAAAAAAAAAAAAAAAAAIAAAGPAAcAGAORAA3ADAecAA/gFgeeAB8wPge4AHMY+AcwAH+AgAbBAD8h+IThAAYwP4aBAAAABwSAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+)
+_SILVER = (
+    ('银之间','gold','AAAAAAAAAAAAAAAAAAAIAEAAT4BzwA4ADtwH/ABwA2+Ax8AH4D74D3wB7gPvgPbAHcA2+Bt8ADADxYF3MAQAN9wm9wIAA33Af+D4ADfcB+wH8ANtwH5wD/w33A5/wD/DfcCHHADwABwAYAAAAAGAAAAAAAAA'),
+    ('四人东','gray','AAAAAAAAAAAAAA4AAAAAYB6AAAAA4AfAAD8BwD6AA+OBgD+AAxsDwDcAA78P4B8AA/4ffh4AAQYePhfAAAQOHjXgAAAEDCzgAAAAACQAAAAAAAAAAAAAAAAAAAAAAAAA'),
+    ('四人南','gray','AAAAAAAAAAAAAAAAAAAAIAwAAAAAYA4AAA4A4D4AA/+BwDfwAwMDgD74AxsDwP7wA+cfcNzgAf4ePs/gAAYePn3AAAAMHi3AAAAADAgAAAAAAAAAAAAAAAAAAAAAAAAA'),
+    ('三人东','gray','AAAAAAAAAAAAAAAAAAAAAA4AAAAAYB6AADgA4AfAAfgBwD6AAGADgD+AAPgDwDcAAOAP4BwAAAYffh4AAP+ePhfgB8GMHiXgAAAEDCxgAAAAAAQAAAAAAAAAAAAAAAAA'),
+)
+
+
+def _ink(img, color):
+    b,g,r = cv2.split(img.astype('int16'))
+    if color == 'gold':
+        mask = (r>142) & (g>99) & (r-b>45)
+    elif color == 'copper':
+        mask = (r>102) & (r-g>26)
+    else:
+        mask = (img.min(2)>100) & (img.max(2)-img.min(2)<48)
+    return mask.astype('uint8') * 255
+
+
+def _glyph(code, height):
+    return np.unpackbits(np.frombuffer(b64decode(code),np.uint8)).reshape(height,-1)*255
+
+
+def _room_layout(img):
+    h,w = img.shape[:2]
+    for cols in dict.fromkeys((round(684*w/h),1280)):
+        a = cv2.resize(img,(cols,684),interpolation=cv2.INTER_AREA)
+        x0 = round(.48*cols)
+        header = _ink(a[128:214,x0:], 'gold')
+        for group in (_RANKED, _SILVER):
+            name,_,code = group[0]
+            ref = _glyph(code,18)
+            ref2 = cv2.resize(ref,(104,36),interpolation=cv2.INTER_LINEAR)
+            sim = cv2.matchTemplate(header,ref2,cv2.TM_CCOEFF_NORMED)
+            _,quality,_,(u,v) = cv2.minMaxLoc(sim)
+            if quality < .71:
+                continue
+            sim[max(0,v-10):v+11,max(0,u-30):u+31] = 0.
+            if sim.max() > .68:
+                continue
+            # A different room also ends in 之間. Require the complete first
+            # character, including the right half which disambiguates 銀/銅.
+            title = header[v:v+36,u:u+104]
+            if group is _SILVER and any(cv2.matchTemplate(
+                    title[:,left:36],ref2[:,left:36],cv2.TM_CCOEFF_NORMED)[0,0] < .69
+                    for left in (0,17)):
+                continue
+            cx,cy = x0+u+52, 128+v+18
+            if not .54*cols <= cx <= .89*cols or not 153 <= cy <= 189:
+                continue
+            labels = [_Word(name,1.,round(cx*w/cols),round(cy*h/684),True)]
+            for j,(text,color,shape) in enumerate(group[1:]):
+                x,y = cx-7,cy+83+104*j
+                roi = a[y-32:y+32, x-96:x+96]
+                patch = cv2.resize(_ink(roi,color),(48,16),interpolation=cv2.INTER_AREA)
+                template = _glyph(shape,16)
+                if cv2.matchTemplate(patch,template,cv2.TM_CCOEFF_NORMED)[0,0] < .72:
+                    break
+                # Check 四 vs 三 and 東 vs 南 independently of the shared 人.
+                if any(cv2.matchTemplate(patch[:,i:i+16],template[:,i:i+16],
+                       cv2.TM_CCOEFF_NORMED)[0,0] < .65 for i in (0,32)):
+                    break
+                labels.append(_Word(text,1.,round(x*w/cols),round(y*h/684),True))
+            if len(labels)==4:
+                return labels
+    return []
+
+
+def _home_layout(img, shapes):
+    h,w = img.shape[:2]
+    white = cv2.inRange(img,(199,199,199),(255,255,255))
+    # Search in two projections: fixed vertical FoV and viewport-scaled.
+    # This tolerates a change of monitor aspect or menu anchoring.
+    for cols in dict.fromkeys((round(171*w/h),320)):
+        mask = cv2.resize(white,(cols,171),interpolation=cv2.INTER_AREA)
+        labels = []
+        score = 0.
+        for name,x,y,code in shapes:
+            ref = _glyph(code,20)
+            sim = cv2.matchTemplate(mask,ref,cv2.TM_CCOEFF_NORMED)
+            _,quality,_,(u,v) = cv2.minMaxLoc(sim)
+            cx,cy = (u+28)/cols, (v+10)/171
+            if quality < .59 or abs(cx-x/1280) > .16 or abs(cy-y/684) > .045:
+                break
+            if labels and abs(cx*w-labels[0].x) > .025*w:
+                break
+            # Reject duplicate copies of the same menu, e.g. a nested screenshot.
+            sim[max(0,v-8):v+9,max(0,u-20):u+21] = 0.
+            if sim.max() >= .58:
+                break
+            score += quality
+            labels.append(_Word(name,1.,round(cx*w),round(cy*h)))
+        if len(labels) == 3 and score >= 2.02:
+            return labels
+    return []
+
+
+def _layout(img):
+    return _home_layout(img,_WEB_HOME) or _home_layout(img,_HOME_SHAPES) or _room_layout(img)
+
+
+def _gold_label(img, x, y, half_width, code):
+    """Match the full dark lettering inside a gold button in WebGL units."""
+    h,w=img.shape[:2]
+    k=h/1369
+    cx,cy=round(w/2+(x-1280)*k),round(y*k)
+    dx,dy=round(half_width*k),round(44*k)
+    if cx-dx<0 or cy-dy<0 or cx+dx>w or cy+dy>h:return None
+    b,g,r=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
+    gold=(r>190)&(g>140)&(r-b>55)&(r-g<90)
+    if gold.mean()<.67:return None
+    ref=_glyph(code,20)
+    ink=((g<136)&(r<166)&(b<118)).astype(np.uint8)
+    mask=cv2.resize(ink*255,(ref.shape[1],20),interpolation=cv2.INTER_AREA)>92
+    for a,b in zip(np.hsplit(mask,2),np.hsplit(ref>0,2)):
+        if np.count_nonzero(a^b)>.34*b.sum():return None
+    return cx,cy
+
+
+_CONFIRM_GOLD='AAAAAAAAAAAAAAAAAAAAAAAIAAAAbm4AAPpuAAC0SgAA1G4AAPxEAAD8QQAA3GwAABz4AAAefgAAEAYAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+_MATCH_GOLD='AAAAAAAAAAAAAAAAAAAAAAAAAAAADiYAAH4/AABYbgAATi4AAP4uAAD+IwAA7iUAAE58AAAOfQAADgcAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+
+def _locate_gold(img,x,y,shape):
+    # A 720p window rounds the center of the rendered label several
+    # pixels away from the reference. Keep both glyph checks unchanged.
+    for dx in (0,-4,4,-7,7):
+        for dy in (0,-2,2):
+            match=_gold_label(img,x+dx,y+dy,96,shape)
+            if match:return match
+    return None
+
+
+def _valid(img):
+    return (isinstance(img, np.ndarray) and img.dtype == np.uint8 and img.ndim == 3
+            and img.shape[2] == 3 and img.shape[0] >= 480
+            and 1.42 <= img.shape[1] / img.shape[0] <= 2.45)
+
+
+class Lobby:
+    def __init__(self, mode='四人东'):
+        self.mode = _norm(mode)
+        if self.mode not in ('四人东','四人南'):
+            raise ValueError('仅可选择四人东或四人南')
+        self._ocr = None
+        self._stage = 'unknown'
+        self._entered = 0.
+        self._candidate = None
+        self._verified = None
+        self._last = self._prior = None
+
+    @property
+    def confirmed(self):
+        return (self._stage == 'table' and self._verified is not None
+                and monotonic() - self._verified < 180)
+
+    def _engine(self):
+        if self._ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+            self._ocr = RapidOCR(use_cls=False, intra_op_num_threads=3, inter_op_num_threads=1,
+                                 det_limit_type='max')
+        return self._ocr
+
+    def _title(self, img):
+        # A single recognition crop is much cheaper than detecting the entire board.
+        k = img.shape[0] / 1369
+        roi = img[round(243*k):round(291*k), round(69*k):round(350*k)]
+        lines, _ = self._engine()(np.ascontiguousarray(roi), use_det=False)
+        if not lines or len(lines) != 1:
+            return '', 0.
+        return _norm(lines[0][0]), float(lines[0][1])
+
+    def note_table(self, img):
+        """Verify the actual in-game title. An uncertain read revokes replay."""
+        self._candidate = self._last = self._verified = self._prior = None
+        self._stage = 'table'
+        if not _valid(img):
+            return False
+        try:
+            text, confidence = self._title(img)
+        except Exception:
+            return False
+        if confidence >= .93 and text == '银之间' + self.mode:
+            self._verified = monotonic()
+        return self.confirmed
+
+    def _fixed_words(self,img,boxes):
+        h,w=img.shape[:2]
+        if h<900:
+            img=cv2.resize(img,None,fx=1.5,fy=1.5,interpolation=cv2.INTER_CUBIC)
+            h,w=img.shape[:2]
+        k=h/1369
+        def crop(x,y,dx,dy):
+            cx,cy=round(w/2+(x-1280)*k),round(y*k)
+            d,e=round(dx*k),round(dy*k)
+            return np.ascontiguousarray(img[cy-e:cy+e,cx-d:cx+d])
+        results,_=self._engine().text_rec([crop(*q) for q in boxes])
+        return results
+
+    def _rematch(self,img):
+        # Only the precise "another ranked match" question can override the
+        # ordinary veto on dialogs containing Cancel. Validate all five lines.
+        point=_locate_gold(img,1053,1007,_MATCH_GOLD)
+        if not point:return None
+        results=self._fixed_words(img,[(1280,314,145,46),(1280,560,152,34),
+             (1280,647,380,44),(1280,731,160,31),(1503,1007,90,39)])
+        if len(results)!=5 or min(c for t,c in results)<.90:return None
+        header,query,mode,end,cancel=[_norm(txt) for txt,_ in results]
+        if (header!='再来一场' or query!='要再进行一场' or mode!='段位场银之间'+self.mode
+                or not re.fullmatch(r'的匹配对局[吗嗎]?\?',end) or cancel!='取消'):
+            return None
+        return _Word('确认',1.,*point,True)
+
+    def _finish_page(self,img,*,passive=False):
+        # The animated results leave the underlying playfield visible. OCR
+        # often drops the second character of 確認. Verify the actual strokes,
+        # the full room title, 終局 and all four score rows before accepting.
+        point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
+        if not point:return []
+        h,w=img.shape[:2]
+        k=h/1369
+        boxes=[(274,267,140,24),(1250,108,80,43),(2190,670,114,36),(1475,384,155,44),
+               (1570,637,142,45),(1678,869,134,49),(1821,1095,128,47)]
+        # Passive recognition may begin on the final page itself. The extra
+        # evidence authorizes stopping only, never replaying without provenance.
+        if passive or self.confirmed:
+            boxes.extend([(1914,1255,105,38),(1914,1255,135,30)])
+        results=self._fixed_words(img,boxes)
+        if len(results)!=len(boxes) or any(conf<.90 for _,conf in results[:2]):return []
+        room,header,progress=[_norm(txt) for txt,_ in results[:3]]
+        if room!='银之间'+self.mode or header!='终局':return []
+        # Verify the blue replay button in two independent crops next to
+        # the gold confirm button. Avoid a full-page OCR timeout at 720p.
+        if (len(results)==9 and (passive or self.confirmed)
+                and all(_norm(t)=='再来一场' and p>=.90 for t,p in results[7:])):
+            cx,cy=round(w/2+634*k),round(1255*k)
+            dx,dy=round(134*k),round(40*k)
+            blue,green,red=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
+            if ((blue-red>42)&(blue-green>22)&(blue>85)).mean()>.58:
+                return [_Word(room,1.,round(274*k),round(267*k),True),
+                        _Word(header,1.,w//2,round(108*k),True),
+                        _Word('再来一场',1.,cx,cy,True)]
+        progress_ok=False
+        if re.fullmatch(r'\d{1,5}/[1-9]\d{2,4}',progress):
+            confidence=results[2][1]
+            progress_ok=confidence>=.94
+            if .90<=confidence<.94:
+                # The last digit may touch the crop edge. Require identical
+                # digits and a high-confidence reread with wider margins.
+                check=self._fixed_words(img,[(2190,670,120,38)])
+                progress_ok=(len(check)==1 and check[0][1]>=.98
+                             and _norm(check[0][0])==progress)
+        if progress_ok:
+            stage='段位分'
+        else:
+            rows=[txt.strip().replace('−','-') for txt,_ in results[3:7]]
+            if any(conf<.9 for _,conf in results[3:7]) or not all(re.fullmatch(r'-?[0-9]{1,6}',v) for v in rows):return []
+            scores=list(map(int,rows))
+            if scores!=sorted(scores,reverse=True) or sum(scores)!=100000:return []
+            stage='最终顺位'
+        return [_Word(room,1.,round(274*k),round(267*k),True),
+                _Word(header,1.,w//2,round(108*k),True),_Word(stage,1.,w//2,h//2,True),
+                _Word('确认',1.,*point,True)]
+
+    def finish_marker(self,img,*,include_lobby=True):
+        """Read-only match boundary. Never interpret a hand result as a match."""
+        if not _valid(img):return None
+        try:
+            if self._finish_page(img,passive=True) or self._rematch(img):
+                return '终局'
+            # Each supported menu requires its full set of matching glyphs.
+            # A generic OCR occurrence of 确认, 结算 or 流局 is insufficient.
+            if include_lobby and _layout(img):return '大厅'
+        except Exception:
+            return None
+        return None
+
+    def reset_candidate(self):
+        """A preference change invalidates any half-confirmed menu target."""
+        self._candidate=None
+
+    def _words(self, img):
+        h,w = img.shape[:2]
+        finish=self._finish_page(img)
+        if finish:return finish
+        labels = _layout(img)
+        if labels:
+            return labels
+        engine = self._engine()
+        # Detect once, recognize only plausible horizontal UI text. All
+        # surviving positions still use client pixels, including on ultrawide.
+        # Some RapidOCR versions choose 2000 px detection for large clients
+        # despite a configured limit. Bound the detector cost explicitly.
+        scale = min(1., 928/w)
+        small = cv2.resize(img, (round(w*scale), round(h*scale)), interpolation=cv2.INTER_AREA)
+        boxes, _ = engine(small, use_rec=False)
+        crops, centers = [], []
+        for box in ([] if boxes is None else boxes):
+            x,y,bw,bh = cv2.boundingRect(np.asarray(box, dtype=np.float32) / scale)
+            if not (.021*h <= bh <= .18*h and 1.1*bh <= bw <= .8*w):
+                continue
+            crops.append(img[max(y,0):y+bh, max(x,0):x+bw])
+            centers.append((x+bw//2, y+bh//2))
+        if not crops:
+            return []
+        lines, _ = engine.text_rec(crops)
+        return [_Word(_norm(text), float(conf), *point)
+                for point, (text,conf) in zip(centers,lines) if conf >= .55]
+
+    def _decide(self, words, w, h):
+        """Return (status, matched word, next stage), or a passive status."""
+        labels = {v.text for v in words}
+        strong = {v.text for v in words if v.confidence >= .84}
+        def pick(accepted, left=.05, top=.10, bottom=.96):
+            matches = [v for v in words if v.text in accepted]
+            if len(matches) != 1:
+                return None
+            v = matches[0]
+            if v.confidence >= .90 and left*w <= v.x <= .975*w and top*h <= v.y <= bottom*h:
+                return v
+            return None
+
+        if any(s in label for s in ('匹配中','取消匹配','等待匹配','匹配成功') for label in labels):
+            self._verified = None
+            return '匹配中，等待牌桌', None, None
+        if any(term in s for term in _BLOCK for s in labels):
+            self._verified = None
+            return '弹窗或交易待核，暂不操作', None, None
+        titles = {s for s in labels if '之间' in s and ('人东' in s or '人南' in s)}
+        if titles and titles != {'银之间' + self.mode}:
+            self._verified = None
+            return '对局来源不符', None, None
+
+        replay = pick(_REPLAY, top=.50, bottom=.98)
+        back = pick(_RETURN, top=.50, bottom=.98)
+        stage=labels & {'最终顺位','段位分'}
+        if (len(stage)==1 and labels=={'终局','银之间'+self.mode,'确认'}|stage
+                and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
+            self._stage='table'
+            self._verified=monotonic()
+            return stage.pop()+' · 确认',pick({'确认'},left=.65,top=.80,bottom=.98),'table'
+        final = bool(_FINAL & strong or (replay and back))
+        if labels & (_REPLAY | _RETURN | _FINAL):
+            if labels & (_OTHER | (_MODES - {self.mode}) | {'段位场'}):
+                self._verified = None
+                return '结算来源不明确', None, None
+            if self.confirmed and final:
+                if replay:
+                    return '银之间' + self.mode + ' · 再来一场', replay, 'queue'
+                if back:
+                    return '结算 · 返回大厅', back, 'returned'
+                ok = pick({'确认','确定','继续','下一步'}, top=.55, bottom=.98)
+                if ok and strong & _FINAL and not labels & _REPLAY:
+                    return '结算 · ' + ok.text, ok, 'table'
+            return '等待明确的对局结算', None, None
+
+        if titles:
+            return '牌桌标题可见，等待发牌', None, None
+        if labels & {'确认','确定','同意','继续','关闭','下一步'}:
+            return '等待弹窗关闭', None, None
+
+        modes = labels & _MODES
+        rooms = labels & _ROOMS
+        anchored = bool(words) and all(v.anchored for v in words)
+        if modes:
+            if (self._stage != 'silver' and not anchored) or rooms != {'银之间'} or '银之间' not in strong or labels & _HOME:
+                return '房间或模式未确认', None, None
+            mode = pick({self.mode + suffix for suffix in ('','风','场','风场')}, left=.30)
+            if mode and len(strong & _MODES) >= 2:
+                return '银之间 · ' + self.mode, mode, 'queue'
+            return '等待明确的' + self.mode + '按钮', None, None
+        if rooms:
+            if (self._stage == 'ranked' or anchored) and len(strong & _ROOMS) >= 2 and not labels & _HOME:
+                silver = pick({'银之间'}, left=.30)
+                if silver:
+                    return '选择银之间', silver, 'silver'
+            return '等待段位场房间列表', None, None
+        if '段位场' in strong and strong & _HOME:
+            rank = pick({'段位场'}, left=.48, top=.08, bottom=.88)
+            # A player's stats tabs also say 段位场 / 友人场 side by side.
+            # Only the vertical menu on the right is the home screen.
+            if rank and any(v.text in _HOME and v.confidence >= .84
+                            and v.y > rank.y + .045*h and abs(v.x-rank.x) < .18*w
+                            for v in words):
+                self._verified = None
+                return '进入段位场', rank, 'ranked'
+        return '等待大厅、结算或发牌', None, None
+
+    def observe(self, img):
+        """Return (label, client point or None). No side effects on the client."""
+        self._prior = None
+        start = monotonic()
+        if self._stage in ('ranked','silver') and start - self._entered > 35:
+            self._stage = 'unknown'
+            self._candidate = None
+        if not _valid(img):
+            self._candidate = None
+            return '等待完整客户区', None
+        h,w = img.shape[:2]
+        try:
+            rematch=self._rematch(img)
+            if not rematch:words=self._words(img)
+        except Exception as exc:
+            self._candidate = None
+            return '本机大厅识别异常 · ' + type(exc).__name__, None
+        now = monotonic()
+        if now - start > 5.:
+            self._candidate = None
+            return '识别耗时较长，重看大厅', None
+        if rematch:
+            label,target,following='确认匹配 · 银之间'+self.mode,rematch,'queue'
+        else:
+            label, target, following = self._decide(words, w, h)
+        if not target:
+            self._candidate = None
+            return label, None
+        key = (label, following, w, h)
+        if self._last and self._last[0] == key and now - self._last[1] < 5:
+            self._candidate = None
+            return '等待界面切换', None
+        old = self._candidate
+        self._candidate = (key, target, now)
+        if not (old and old[0] == key and now - old[2] <= 8
+                and max(abs(old[1].x-target.x), abs(old[1].y-target.y)) <= .015*h):
+            return label + ' · 等待第二帧', None
+        self._candidate = None
+        self._prior = self._stage, self._entered, self._verified
+        self._last = key, now
+        self._stage, self._entered = following, now
+        if following != 'table':
+            self._verified = None
+        return label, (target.x, target.y)
+
+    def not_sent(self):
+        """Roll back a suggestion rejected by the caller's fresh-frame checks."""
+        if self._prior is not None:
+            self._stage, self._entered, self._verified = self._prior
+            self._prior = self._candidate = self._last = None
