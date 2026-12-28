@@ -186,6 +186,7 @@ EN = {
     "弹窗或交易待核，暂不操作": "Dialog or transaction requires review",
     "对局来源不符": "Unexpected match",
     "等待明确的对局结算": "Waiting for final results",
+    "等待核对终局房间和四家分数": "Checking the final room and all four scores",
     "终局奖励 · 关闭": "Dismiss match rewards",
     "宝匣与羁绊 · 确认": "Confirm chest and bond results",
     "连接异常 · 确认重试": "Connection lost · Retry",

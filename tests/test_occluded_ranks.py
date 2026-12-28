@@ -1,0 +1,198 @@
+"""Synthetic final standings with the room name hidden by character artwork."""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from autoplay import Session
+from lobby import Lobby, _rank_layout
+
+
+CONFIRM = (2276, 1255)
+SCORES = ('40100', '27400', '20300', '12200')
+
+
+class OccludedRanksTests(unittest.TestCase):
+    def setUp(self):
+        self.img = np.zeros((1369, 2560, 3), np.uint8)
+        self.lobby = Lobby('四人东')
+        self.words = [('八間·四東', .65), ('終局', .95), ('', .1)]
+        self.words.extend((score, .99) for score in SCORES)
+        self.words.extend([('再來一場', .98), ('再來一場', .99)])
+        self.clock = self.mock('lobby.monotonic', return_value=100.)
+        self.layout = self.mock('lobby._rank_layout', return_value=True)
+        self.gold = self.mock('lobby._locate_gold', side_effect=lambda img, x, *rest:
+                              CONFIRM if x == CONFIRM[0] else None)
+        self.title = self.mock('lobby.Lobby._title', return_value=('银之间四人东', .99))
+        self.mock('lobby.Lobby._fixed_words', side_effect=lambda img, boxes: self.words[:len(boxes)])
+        # The fallback detector sees no text. Never load a real OCR engine.
+        self.mock('lobby.Lobby._engine', return_value=Mock(return_value=([], None)))
+        self.mock('lobby._layout', return_value=[])
+
+    def mock(self, name, **options):
+        p = patch(name, **options)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def verify_table(self):
+        self.assertTrue(self.lobby.note_table(self.img))
+        self.assertTrue(self.lobby.confirmed)
+
+    def assert_no_action(self):
+        self.assertFalse(self.lobby._finish_page(self.img))
+        self.assertIsNone(self.lobby.observe(self.img)[1])
+        self.clock.return_value += .8
+        self.assertIsNone(self.lobby.observe(self.img.copy())[1])
+
+    def test_recent_verified_table_can_confirm_only_after_two_frames(self):
+        self.verify_table()
+        self.clock.return_value += 15.
+        result = self.lobby._finish_page(self.img)
+        self.assertEqual({v.text for v in result}, {'银之间四人东', '终局', '最终顺位', '确认'})
+        self.assertTrue(all(v.anchored for v in result))
+        self.assertIsNone(self.lobby.observe(self.img)[1])
+        self.clock.return_value += .8
+        self.assertEqual(self.lobby.observe(self.img.copy()), ('最终顺位 · 确认', CONFIRM))
+        self.assertIsNone(self.lobby.observe(self.img)[1])
+        self.assertEqual(self.lobby._verified, 100.)
+
+    def test_partial_title_must_not_contradict_the_table(self):
+        self.verify_table()
+        for name in ('金之間·四東', '銀之間·四南', '間·三東', '玉之間', '取消'):
+            with self.subTest(current=name):
+                self.words[0] = (name, .67)
+                self.assert_no_action()
+
+    def test_stale_button_is_rechecked_and_only_verified_ranks_can_retry(self):
+        self.verify_table()
+        session = Session('四人东')
+        session.lobby = self.lobby
+        grab = SimpleNamespace(hwnd=11, rect=(0, 0, 2560, 1369),
+                               frame=Mock(return_value=self.img.copy()))
+        self.mock('autoplay.client_id', return_value=(11, 42, 3))
+        self.mock('autoplay.monotonic', side_effect=lambda: self.clock.return_value)
+        post = self.mock('autoplay.send_local', return_value=True)
+
+        def observe_pair(at):
+            for t in (at, at+1):
+                self.clock.return_value = t
+                session.menu(grab, self.img)
+
+        # The button remains visible but the fourth badge has disappeared.
+        self.layout.side_effect = lambda frame: frame is self.img
+        observe_pair(101.)
+        grab.frame.assert_called_once()
+        post.assert_not_called()
+        self.layout.side_effect = None
+        observe_pair(104.)
+        post.assert_called_once_with(11, CONFIRM, (2560, 1369))
+        observe_pair(111.)
+        observe_pair(118.)
+        self.assertEqual(post.call_count, 2)
+        observe_pair(137.)
+        self.assertEqual(post.call_count, 3)
+        observe_pair(281.)
+        self.assertEqual(post.call_count, 3)
+
+    def test_stop_after_match_recognizes_covered_standings_without_input(self):
+        self.verify_table()
+        session = Session('四人东')
+        session.lobby = self.lobby
+        session.set_finish_after(True)
+        grab = SimpleNamespace(hwnd=11, rect=(0, 0, 2560, 1369), frame=Mock())
+        self.mock('autoplay.client_id', return_value=(11, 42, 3))
+        self.mock('autoplay.monotonic', side_effect=lambda: self.clock.return_value)
+        post = self.mock('autoplay.send_local')
+        for at in (102., 103.):
+            self.clock.return_value = at
+            session.menu(grab, self.img)
+        self.assertTrue(session.finished.is_set())
+        post.assert_not_called()
+
+    def test_unknown_expired_or_invalidated_table_cannot_supply_room(self):
+        self.assert_no_action()
+        self.verify_table()
+        self.clock.return_value += 181.
+        self.assertFalse(self.lobby.confirmed)
+        self.assert_no_action()
+        self.verify_table()
+        self.lobby.invalidate_table()
+        self.assert_no_action()
+
+    def test_prior_wrong_room_or_mode_does_not_verify_this_match(self):
+        for name in ('金之间四人东', '银之间四人南', '银之间三人东'):
+            with self.subTest(previous=name):
+                self.title.return_value = (name, .99)
+                self.assertFalse(self.lobby.note_table(self.img))
+                self.assert_no_action()
+
+    def test_clear_contradictory_room_or_mode_overrides_prior_verification(self):
+        for name in ('金之間·四人東', '銀之間·四人南', '銀之間·三人東'):
+            with self.subTest(current=name):
+                self.verify_table()
+                self.words[0] = (name, .99)
+                self.assert_no_action()
+
+    def test_missing_button_or_rank_layout_blocks_confirmation(self):
+        self.verify_table()
+        self.layout.return_value = False
+        self.assert_no_action()
+        self.verify_table()
+        self.layout.return_value = True
+        self.gold.side_effect = None
+        self.gold.return_value = None
+        self.assert_no_action()
+
+    def test_weak_or_nonfinal_heading_is_not_a_match_result(self):
+        for heading in [('終局', .81), ('流局', .99), ('東四局', .99)]:
+            with self.subTest(heading=heading):
+                self.verify_table()
+                self.words[1] = heading
+                self.assert_no_action()
+
+    def test_every_rank_requires_a_confident_numeric_score(self):
+        for i, score in enumerate(SCORES, 3):
+            for reading in [(score, .89), ('', .99), ('?', .99)]:
+                with self.subTest(row=i-2, reading=reading):
+                    self.verify_table()
+                    self.words[i] = reading
+                    self.assert_no_action()
+                    self.words[i] = (score, .99)
+
+    def test_out_of_order_or_inconsistent_total_is_rejected(self):
+        for scores in [('40100', '20300', '27400', '12200'),
+                       ('40100', '27400', '20300', '12100')]:
+            with self.subTest(scores=scores):
+                self.verify_table()
+                self.words[3:7] = [(s, .99) for s in scores]
+                self.assert_no_action()
+
+    def test_rank_evidence_never_authorizes_blue_replay(self):
+        self.verify_table()
+        self.img[1215:1295, 1780:2048] = (180, 90, 55)
+        # Both replay OCR readings are strong. The room must still be legible.
+        self.assert_no_action()
+        self.words[0] = ('銀之間·四人東', .99)
+        self.assertIsNone(self.lobby.observe(self.img)[1])
+        self.clock.return_value += .8
+        self.assertEqual(self.lobby.observe(self.img.copy()),
+                         ('银之间四人东 · 再来一场', (1914, 1255)))
+
+
+class RankBadgeTests(unittest.TestCase):
+    def test_all_four_discs_and_their_lettering_are_required(self):
+        img = np.zeros((1369, 2560, 3), np.uint8)
+        for i, (x, y, r) in enumerate(((1947, 378, 28), (1939, 635, 23),
+                                        (2064, 869, 23), (2188, 1099, 23))):
+            cv2.circle(img, (x, y), r, (210, 110, 46), -1)
+            self.assertFalse(_rank_layout(img))
+            cv2.rectangle(img, (x-9, y-6), (x+9, y+6), (235, 204, 164), -1)
+            self.assertEqual(_rank_layout(img), i == 3)
+        half = cv2.resize(img, (1280, 685), interpolation=cv2.INTER_AREA)
+        self.assertTrue(_rank_layout(half))
+
+
+if __name__ == '__main__':
+    unittest.main()

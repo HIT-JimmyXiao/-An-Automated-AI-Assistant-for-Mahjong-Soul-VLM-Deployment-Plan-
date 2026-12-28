@@ -51,6 +51,7 @@ class _Word:
     x: int
     y: int
     anchored: bool = False
+    from_table: bool = False
 
 
 # The three calligraphic labels often yield no boxes in PP-OCR. Compare
@@ -223,6 +224,33 @@ _REWARD_GLYPH = (
 REWARD_ACTION = '终局奖励 · 关闭'
 SUMMARY_STAGE = '宝匣与羁绊'
 SUMMARY_ACTION = SUMMARY_STAGE + ' · 确认'
+RANK_ACTION = '最终顺位 · 确认'
+
+
+def _rank_layout(img):
+    """All four blue PT discs must be visible, including the last animated row."""
+    h,w=img.shape[:2]
+    k=h/1369
+    for x,y,d in ((1947,378,32),(1939,635,27),(2064,869,27),(2188,1099,27)):
+        left,right=(round(w/2+(v-1280)*k) for v in (x-d,x+d))
+        top,bottom=round((y-d)*k),round((y+d)*k)
+        if left<0 or right>w or top<0 or bottom>h:return False
+        b,g,r=cv2.split(img[top:bottom,left:right].astype(np.int16))
+        blue=(b>133)&(b-r>82)&(b-g>35)&(g>65)
+        ink=(b>190)&(g>171)&(r>109)&(b-r>23)
+        if not (.40<blue.mean()<.61 and .045<ink.mean()<.12):return False
+        mask=cv2.resize(blue.astype(np.uint8)*255,(12,12),interpolation=cv2.INTER_AREA)
+        corners=[0,1,10,11]
+        if (mask[np.ix_(corners,corners)]>100).sum()>1:return False
+    return True
+
+
+def _standing_scores(rows):
+    values=[t.strip().replace('−','-') for t,_ in rows]
+    if len(values)!=4 or any(not p>=.90 for _,p in rows):return False
+    if not all(re.fullmatch(r'-?[0-9]{1,6}',v) for v in values):return False
+    scores=list(map(int,values))
+    return scores==sorted(scores,reverse=True) and sum(scores)==100000
 
 
 def _summary_shape(img):
@@ -373,7 +401,7 @@ class Lobby:
         # the full room title, 終局 and all four score rows before accepting.
         h,w=img.shape[:2]
         point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
-        if not point and h<650 and _summary_shape(img):
+        if not point and h<650 and (_summary_shape(img) or _rank_layout(img)):
             # Re-read the same strokes at subpixel resolution on tiny clients.
             large=cv2.resize(img,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
             match=_locate_gold(large,2276,1255,_CONFIRM_GOLD)
@@ -399,9 +427,23 @@ class Lobby:
             check=self._fixed_words(cv2.convertScaleAbs(img,alpha=2.4),[(274,267,150,24)])
             if len(check)==1 and _norm(results[0][0]) in ('银之间'+self.mode,'银之间四人束'):
                 results=[check[0],*results[1:]]
-        if len(results)!=len(boxes) or any(conf<.90 for _,conf in results[:2]):return []
+        if len(results)!=len(boxes) or not results[1][1]>=.90:return []
         room,header,progress=[_norm(txt) for txt,_ in results[:3]]
-        if room!='银之间'+self.mode or header!='终局':return []
+        if header!='终局':return []
+        # Winner artwork sometimes covers the room name. Only carry forward
+        # this client's unexpired table check for a complete four-seat ranking.
+        # This path cannot select a room, request a rematch or renew the check.
+        expected='银之间'+self.mode
+        if room!=expected or not results[0][1]>=.90:
+            opposite='南' if self.mode=='四人东' else '东'
+            if (not self.confirmed or summary or blue_fraction>=.10
+                    or not results[0][1]<.90 or any(s in room for s in _OTHER | set(_BLOCK))
+                    or any(s in room for s in ('铜','金','玉','王座','三',opposite))
+                    or not _standing_scores(results[3:7]) or not _rank_layout(img)):
+                return []
+            return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),
+                    _Word(header,1.,w//2,round(108*k),True),
+                    _Word('最终顺位',1.,w//2,h//2,True),_Word('确认',1.,*point,True)]
         # Verify the blue replay button in two independent crops next to
         # the gold confirm button. Avoid a full-page OCR timeout at 720p.
         if (len(results)==9
@@ -424,10 +466,7 @@ class Lobby:
         elif progress_ok:
             stage='段位分'
         else:
-            rows=[txt.strip().replace('−','-') for txt,_ in results[3:7]]
-            if any(conf<.9 for _,conf in results[3:7]) or not all(re.fullmatch(r'-?[0-9]{1,6}',v) for v in rows):return []
-            scores=list(map(int,rows))
-            if scores!=sorted(scores,reverse=True) or sum(scores)!=100000:return []
+            if not _standing_scores(results[3:7]):return []
             stage='最终顺位'
         return [_Word(room,1.,round(274*k),round(267*k),True),
                 _Word(header,1.,w//2,round(108*k),True),_Word(stage,1.,w//2,h//2,True),
@@ -463,6 +502,8 @@ class Lobby:
                     _Word('终局',1.,w//2,h//12,True),_Word('获得奖励',1.,*reward,True)]
         finish=self._finish_page(img)
         if finish:return finish
+        # A failed ranking check must not become a generic OCR "Confirm".
+        if _rank_layout(img):return [_Word('顺位待核',0.,0,0)]
         labels = _layout(img)
         if labels:
             return labels
@@ -490,6 +531,7 @@ class Lobby:
     def _decide(self, words, w, h):
         """Return (status, matched word, next stage), or a passive status."""
         labels = {v.text for v in words}
+        if '顺位待核' in labels:return '等待核对终局房间和四家分数',None,None
         strong = {v.text for v in words if v.confidence >= .84}
         def pick(accepted, left=.05, top=.10, bottom=.96):
             matches = [v for v in words if v.text in accepted]
@@ -525,8 +567,12 @@ class Lobby:
         stage=labels & {'最终顺位','段位分',SUMMARY_STAGE}
         if (len(stage)==1 and labels=={'终局','银之间'+self.mode,'确认'}|stage
                 and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
-            self._stage='table'
-            self._verified=monotonic()
+            if any(v.from_table for v in words):
+                if stage!={'最终顺位'} or not self.confirmed:
+                    return '等待核对终局房间和四家分数',None,None
+            else:
+                self._stage='table'
+                self._verified=monotonic()
             return stage.pop()+' · 确认',pick({'确认'},left=.65,top=.80,bottom=.98),'table'
         final = bool(_FINAL & strong or (replay and back))
         if labels & (_REPLAY | _RETURN | _FINAL):

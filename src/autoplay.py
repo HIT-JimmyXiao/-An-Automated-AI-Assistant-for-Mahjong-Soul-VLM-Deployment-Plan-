@@ -13,7 +13,7 @@ import recovery
 from table_link import table_id,send_local
 from engine import title
 from actions import abort_choice
-from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE
+from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
@@ -370,9 +370,9 @@ class Session:
             self.status='等待画面变化 · '+label
             return False
         if repeat and menu and self.retries>=1:
-            # Only a fully re-attested final summary may retry after the cap.
+            # Only fully rechecked standings and summary pages can retry here.
             # A new match request, a dialog or a generic OK never qualifies.
-            if label!=SUMMARY_ACTION or now-self.last_at<min(60,10*(self.retries+1)):
+            if label not in (SUMMARY_ACTION,RANK_ACTION) or now-self.last_at<min(60,10*(self.retries+1)):
                 self.status='等待菜单变化 · '+label
                 return False
         if repeat and now-self.last_at<retry_delay(label,self.retries):
@@ -405,11 +405,12 @@ class Session:
         if menu and label==REWARD_ACTION and self.lobby._reward_page(current)!=point:
             self.status='目标移动，重新识别'
             return False
-        if menu and label==SUMMARY_ACTION:
+        if menu and label in (SUMMARY_ACTION,RANK_ACTION):
             # The confirm button also appears on unrelated result pages.
             # Verify the headings, room, match end and button on this frame.
             words=self.lobby._finish_page(current,passive=True)
-            if not (any(v.anchored and v.text==SUMMARY_STAGE for v in words)
+            expected=SUMMARY_STAGE if label==SUMMARY_ACTION else '最终顺位'
+            if not (any(v.anchored and v.text==expected for v in words)
                     and any(v.anchored and v.text=='确认' and (v.x,v.y)==point for v in words)):
                 self.status='目标移动，重新识别'
                 return False
