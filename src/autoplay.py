@@ -9,6 +9,7 @@ from time import monotonic
 import threading
 
 import cv2
+import recovery
 from table_link import table_id,send_local
 from engine import title
 from actions import abort_choice
@@ -140,6 +141,63 @@ class Session:
         self.skip_visible=False
         self.settle_until=0.
         self.prompt_number=0
+        self._modal_candidate=None
+        self._modal_check=0.
+        self._modal_sent=None
+        self.recoveries=0
+        self.last_recovery=''
+
+    def recover(self,grab,img):
+        """Handle an in-match connection or away notice before reading tiles."""
+        if self.stopped.is_set():return True
+        if not recovery.modal_shape(img):
+            self._modal_candidate=None
+            self._modal_check=0.
+            if self._modal_sent and self.bind(grab):
+                self._modal_changed()
+            return False
+        # The hand and prompt behind a modal are obsolete, even if the OCR
+        # cannot identify its wording. Never dismiss an unknown dialog.
+        self.pair=self.pending=self.unreadable=None
+        self.skip_visible=False
+        self._end_candidate=None
+        self.lobby.reset_candidate()
+        if not self.bind(grab):
+            self._modal_candidate=None
+            return True
+        now=monotonic()
+        if now<self._modal_check:return True
+        prior=self._modal_candidate
+        self._modal_candidate=None
+        self._modal_check=now+.15
+        result=recovery.detect(img,self.lobby)
+        if not result or result[0] not in (recovery.RECONNECT,recovery.RETURN):
+            self._modal_check=monotonic()+.65
+            self.status='弹窗或交易待核，暂不操作'
+            return True
+        label,point=result
+        if self.stopped.is_set() or monotonic()-now>4.:return True
+        if self._modal_sent and self._modal_sent!=label:
+            self._modal_changed()
+        key=(result,self.target,self.geometry,img.shape)
+        if not prior or prior[0]!=key or now-prior[1]>5.:
+            self._modal_candidate=(key,now)
+            self.status='复核 · '+label
+            return True
+        if self.send(grab,img,point,label,('恢复',label)):
+            self._modal_sent=label
+            self._modal_check=self.last_at+.42
+            self.awaiting=None
+            self.verified_at=self.last_board_at=-100.
+            self.lobby.invalidate_table()
+        return True
+
+    def _modal_changed(self):
+        self.confirmations+=1
+        self.recoveries+=1
+        self.last_recovery=self._modal_sent
+        self.last_feedback='画面已变 · '+self._modal_sent
+        self._modal_sent=None
 
     def settling(self,prompt,now):
         """Start the grace period when Skip vanishes, not on mouse down."""
@@ -299,6 +357,7 @@ class Session:
     def send(self,grab,img,point,label,key,model=None,*,menu_epoch=None):
         if not point or self.stopped.is_set():return False
         menu=key[0]=='菜单'
+        restoring=key[0]=='恢复'
         if menu:
             with self._menu_gate:
                 if menu_epoch is None:menu_epoch=self._menu_epoch
@@ -307,6 +366,9 @@ class Session:
         skipping=label.startswith('跳过')
         same_offer=self.skip_visible and skipping
         repeat=same_offer or (not skipping and key==self.last)
+        if repeat and restoring and now-self.last_at<min(30.,2.5*(1+self.retries)):
+            self.status='等待画面变化 · '+label
+            return False
         if repeat and menu and self.retries>=1:
             # Only a fully re-attested final summary may retry after the cap.
             # A new match request, a dialog or a generic OK never qualifies.
@@ -330,6 +392,16 @@ class Session:
         if not ok() or img.shape!=current.shape:
             self.status='窗口变化，重新识别'
             return False
+        if restoring:
+            if (label not in (recovery.RECONNECT,recovery.RETURN)
+                    or recovery.detect(current,self.lobby)!=(label,point)
+                    or monotonic()-now>2.):
+                self.status='目标移动，重新识别'
+                return False
+        elif recovery.modal_shape(current):
+            self.pair=self.pending=self.unreadable=None
+            self.status='弹窗或交易待核，暂不操作'
+            return False
         if menu and label==REWARD_ACTION and self.lobby._reward_page(current)!=point:
             self.status='目标移动，重新识别'
             return False
@@ -341,7 +413,7 @@ class Session:
                     and any(v.anchored and v.text=='确认' and (v.x,v.y)==point for v in words)):
                 self.status='目标移动，重新识别'
                 return False
-        if key[0]!='菜单':
+        if not menu and not restoring:
             # The skip slot is unchanged when a chi/pon offer changes to
             # a win. Recheck the whole banner row, not only the tap pixel.
             from table_targets import prompt_fallback
@@ -402,7 +474,7 @@ class Session:
         self.status=('已发送 · ' if not attempt else f'重新确认后第 {attempt} 次重试 · ')+label
         if key[0] in ('菜单','提示'):
             self.awaiting=(label,self.last_at,(),(),(),cv2.resize(img,(160,90),interpolation=cv2.INTER_AREA),img.shape[:2])
-        elif key[0]!='立直选牌':
+        elif key[0]!='立直选牌' and not restoring:
             self.awaiting=(label,self.last_at,key[5],key[7][0],key[9],None,None)
         return True
 

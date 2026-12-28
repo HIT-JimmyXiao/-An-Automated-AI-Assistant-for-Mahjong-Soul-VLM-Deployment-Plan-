@@ -113,6 +113,23 @@ class ReaderTiming(unittest.TestCase):
         self.assertEqual(timing['frame_ms'],30)
         self.assertGreater(timing['stable_ms'],timing['frame_ms'])
 
+    def test_dialog_precedes_tiles_and_interrupts_preview(self):
+        # Even a perfectly visible hand must wait for two new observations.
+        with patch.object(self.auto, 'recover', side_effect=[False, True, False, False]):
+            self.play([own(), own(), own()])
+        self.assertEqual(self.read_count, 3)
+        self.assertEqual([f for f,_,_ in self.sent], [3])
+        self.assertEqual(self.auto.fast_win.call_count, 3)
+        self.assertEqual(self.auto.followup.call_count, 3)
+        self.assertEqual(self.analyze.call_count, 2)
+
+    def test_manual_mode_has_no_recovery_input(self):
+        with patch('autoplay.recovery.modal_shape',return_value=True), \
+                patch('autoplay.recovery.detect') as detect:
+            self.play([own(), own()],automatic=False)
+        self.assertFalse(self.sent)
+        detect.assert_not_called()
+
     def test_preview_does_not_commit_or_modify_result(self):
         b=own()
         b.rivers[2]=['2z']

@@ -275,6 +275,10 @@ class Window(QWidget):
         # Do not restart the reader or discard an in-progress call or riichi.
         if self.auto:self.auto.set_finish_after(checked)
         self.poll_auto()
+    def note_progress(self):
+        self._progress_at=time.monotonic()
+        self._progress_time=time.strftime('%Y-%m-%d %H:%M:%S')
+        self._stalled=False
     def poll_auto(self):
         if not (self.auto or self.start_when_ready):return
         import ctypes
@@ -287,7 +291,12 @@ class Window(QWidget):
         armed=self.auto.finish_after.is_set()
         self.finish_btn.setChecked(armed)
         self.finish_btn.setText('取消预约' if armed else '本场结束后停止')
+        if self.auto.confirmations!=self._progress_changes:
+            self._progress_changes=self.auto.confirmations
+            self.note_progress()
+        self._stalled=time.monotonic()-self._progress_at>=90
         msg=('本场后停' if armed else '自动中')+'  ·  '+self.auto.status
+        if self._stalled:msg='90 秒未见进展 · '+msg
         counts=choose(f'发送 {self.auto.count} / 画面变化 {self.auto.confirmations}',
                       f'Sent {self.auto.count} / Screen changes {self.auto.confirmations}')
         self.notice(msg,msg+'\n'+counts+'   '+self.auto.last_feedback)
@@ -299,6 +308,9 @@ class Window(QWidget):
                    sent=session.count if session else 0,changes=session.confirmations if session else 0,
                    finish_after=bool(session and session.finish_after.is_set()),
                    status=session.status if session else self.stop_reason or '已关闭',last=session.last_feedback if session else '')
+        if session:
+            state.update(last_progress=self._progress_time,stalled=self._stalled,
+                         recovery_changes=session.recoveries,last_recovery=session.last_recovery)
         if self.auto_signature==state:return
         try:
             self.writer.put('自动状态.json',json.dumps(dict(time=time.strftime('%Y-%m-%d %H:%M:%S'),**state),ensure_ascii=False,indent=2))
@@ -308,6 +320,9 @@ class Window(QWidget):
         if self.auto:self.auto.stop()
         self.start_when_ready=False;self.host_missing_since=None;self.stop_reason=reason
         self.auto=auto
+        self._progress_changes=0
+        self._progress_board=None
+        self.note_progress()
         self.publish_auto()
         self.auto_btn.setText('停止自动  F8' if auto else '自动打麻将')
         self.auto_btn.setObjectName('stop' if auto else '')
@@ -402,6 +417,12 @@ class Window(QWidget):
         self.last_device=device
         if ok:
             self.last_ok=now
+            if self.auto and b.kyoku and b.left>=0:
+                # Rewriting the same snapshot or retrying a click is not progress.
+                board=(b.round,b.kyoku,b.honba,b.left,tuple(map(len,b.rivers)))
+                if board!=self._progress_board:
+                    self._progress_board=board
+                    self.note_progress()
             if self.written!=b.signature() or now-self.last_write>1.5:
                 self.writer.publish(self.src,b,r,self.style_name());self.written=b.signature();self.last_write=now
             self.update_info(b,r,device)

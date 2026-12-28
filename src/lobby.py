@@ -450,6 +450,11 @@ class Lobby:
         """A preference change invalidates any half-confirmed menu target."""
         self._candidate=None
 
+    def invalidate_table(self):
+        """Recheck the room and current hand after a connection interruption."""
+        self._candidate=self._verified=self._prior=self._last=None
+        self._stage='unknown'
+
     def _words(self, img):
         h,w = img.shape[:2]
         reward=self._reward_page(img)

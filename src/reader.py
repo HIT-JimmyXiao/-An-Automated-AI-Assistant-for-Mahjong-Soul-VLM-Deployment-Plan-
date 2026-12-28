@@ -107,6 +107,13 @@ class Reader(QThread):
                             tracker=Tracker();prev=sig=stable_since=None
                             if auto:auto.pair=auto.unreadable=auto.pending=None
                         client_key=getattr(grab,'client_key',None)
+                    if auto and auto.recover(grab,img):
+                        # A reconnect can skip turns. Rebuild the public board
+                        # from fresh frames instead of replaying an old action.
+                        if prev is not None or sig is not None:tracker=Tracker()
+                        prev=sig=stable_since=prevrep=None
+                        self.result.emit(tag,auto.status,None,None,self.device)
+                        self.event.wait(.17);continue
                     if auto and auto.fast_win(grab,img):
                         self.event.wait(.10);continue
                     if auto and auto.followup(grab,img,model):

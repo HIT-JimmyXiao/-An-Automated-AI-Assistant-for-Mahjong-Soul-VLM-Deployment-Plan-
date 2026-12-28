@@ -83,6 +83,23 @@ class DeskControls(unittest.TestCase):
         self.assertIsNot(w.auto,session)
         self.launch.assert_not_called()
 
+    def test_no_progress_warning_ignores_click_attempts(self):
+        self.w.auto_btn.click()
+        w=self.w
+        w._progress_at-=91.
+        w.auto.count+=1
+        w.poll_auto()
+        self.assertTrue(self.latest()['stalled'])
+        self.assertIn('90 秒未见进展',w.auto_note.text())
+        w.auto.confirmations+=1
+        w.auto.recoveries+=1
+        w.auto.last_recovery='自动摸切 · 我回了'
+        w.poll_auto()
+        self.assertFalse(self.latest()['stalled'])
+        self.assertEqual(self.latest()['recovery_changes'],1)
+        self.assertEqual(self.latest()['last_recovery'],'自动摸切 · 我回了')
+        self.assertTrue(w.auto is not None and not w.auto.stopped.is_set())
+
     def test_f8_stops_even_when_armed(self):
         self.w.auto_btn.click()
         s=self.w.auto
