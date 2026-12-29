@@ -222,6 +222,25 @@ def _locate_gold(img,x,y,shape):
     return None
 
 
+_MATCH_ROOM = {
+    '铜之间': 'AAAAAAAAAAAAAwAAB5/8D5gcDNgcGPv8D9v8AxgcAxgcD9vcD9tcC1tcC1tcC1tcC1vcAxucA9gcH9gcDhg4AAAAAAAAAAAA',
+    '银之间': 'AAAAAAAAAAAAA4/wB4/4B8w4DOwYHG/4D8/4AwwYAww4D8/4D8/wAw2IC22YC034C0zwC0zgA++wH+8cDgwMAAAAAAAAAAAA',
+}
+
+
+def _match_room_glyph(img):
+    """Identify the room in the rematch question, including the non-shared strokes."""
+    h,w=img.shape[:2]
+    k=h/1369
+    transform=np.float32([[k,0,w/2+(1166-1280+.5)*k-.5],[0,k,(612+.5)*k-.5]])
+    patch=cv2.warpAffine(img,transform,(68,68),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP)
+    ink=cv2.resize(_ink(patch,'gold'),(24,24),interpolation=cv2.INTER_AREA)>108
+    for room,code in _MATCH_ROOM.items():
+        diff=ink^(_glyph(code,24)>0)
+        if diff.sum()<=44 and diff[:,12:].sum()<=27:return room
+    return ''
+
+
 def _valid(img):
     return (isinstance(img, np.ndarray) and img.dtype == np.uint8 and img.ndim == 3
             and img.shape[2] == 3 and img.shape[0] >= 480
@@ -417,6 +436,12 @@ class Lobby:
              (1280,647,380,44),(1280,731,160,31),(1503,1007,90,39)])
         if len(results)!=5 or min(c for t,c in results)<.90:return None
         header,query,mode,end,cancel=[_norm(txt) for txt,_ in results]
+        # OCR may omit 銅 completely, even when it is confident about the
+        # remaining words. Recover only this one slot from independent ink.
+        glyph=_match_room_glyph(img)
+        if glyph and glyph!=self.room:return None
+        if glyph==self.room and mode in ('段位场之间'+self.mode,'段位场鋼之间'+self.mode):
+            mode='段位场'+glyph+self.mode
         if (header!='再来一场' or query!='要再进行一场' or mode!='段位场'+self.expected
                 or not re.fullmatch(r'的匹配对局[吗嗎]?\?',end) or cancel!='取消'):
             return None

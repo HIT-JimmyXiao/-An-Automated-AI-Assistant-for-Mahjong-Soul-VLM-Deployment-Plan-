@@ -4,10 +4,11 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import cv2
 
 from autoplay import Session
 from engine import Board, parse
-from lobby import Lobby, _Word, _norm
+from lobby import Lobby, _Word, _norm, _MATCH_ROOM, _glyph, _match_room_glyph
 
 
 FRAME = np.zeros((720, 1280, 3), np.uint8)
@@ -120,6 +121,25 @@ class RoomSelectionTests(unittest.TestCase):
                     self.lines.return_value = question(expected)
                     self.assertEqual(self.twice(lobby, []), ('确认匹配 · ' + expected, (525, 500)))
                     self.assertFalse(lobby.confirmed)
+
+    def test_missing_room_character_needs_independent_matching_strokes(self):
+        self.gold.return_value=(1053,1007)
+        for room,other in ROOMS:
+            img=np.zeros((1369,2560,3),np.uint8)
+            mask=cv2.resize(_glyph(_MATCH_ROOM[room],24),(68,68),
+                            interpolation=cv2.INTER_NEAREST)>0
+            img[612:680,1166:1234][mask]=(54,165,238)
+            self.assertEqual(_match_room_glyph(img),room)
+            target=Lobby(room=room)
+            self.lines.return_value=question('之间四人东')
+            self.assertIsNotNone(target._rematch(img))
+            self.assertIsNone(Lobby(room=other)._rematch(img))
+            self.assertIsNone(Lobby('四人南',room)._rematch(img))
+            self.lines.return_value=question(other+'四人东')
+            self.assertIsNone(target._rematch(img))
+            self.lines.return_value=question('之间四人东')
+            img[612:680,1200:1234]=0
+            self.assertIsNone(target._rematch(img))
 
     def test_session_blocks_cross_room_table_and_prompts(self):
         board = Board(hand=parse('123456m345p456s22z'), kyoku=2, left=58, indicators=['7p'])
