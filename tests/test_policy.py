@@ -202,6 +202,7 @@ class DispatchTests(unittest.TestCase):
         b._prompt=True
         b._buttons={'跳过':(550,370),'杠':(400,370)}
         with patch('autoplay.client_id',return_value=(11,42,3)), \
+             patch('table_targets._prompt_points',side_effect=lambda _: b._buttons), \
              patch('autoplay.send_local',return_value=True) as send, \
              patch('autoplay.monotonic') as clock, \
              patch.object(type(session.lobby),'confirmed',True):

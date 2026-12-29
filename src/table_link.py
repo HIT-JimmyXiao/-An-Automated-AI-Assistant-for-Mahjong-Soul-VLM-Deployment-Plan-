@@ -65,10 +65,19 @@ def host_alive(target):
     except (OSError,psutil.Error):return True
 
 
-def _launch():
+def _launch(*,resume=False,background=False):
     exe=Path(sys.executable).with_name('pythonw.exe')
-    return subprocess.Popen([str(exe),'-B','-s',str(HOST),'--lang','en' if is_en() else 'zh'],cwd=HOST.parent,
-                            env=dict(os.environ),creationflags=subprocess.CREATE_NO_WINDOW)
+    args=[str(exe),'-B','-s',str(HOST),'--lang','en' if is_en() else 'zh']
+    options={}
+    if resume:
+        from uuid import uuid4
+        args+=['--resume','background' if background else 'visible','--launch-id',uuid4().hex]
+        startup=subprocess.STARTUPINFO()
+        startup.dwFlags|=subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow=4  # SW_SHOWNOACTIVATE on the first native show.
+        options['startupinfo']=startup
+    return subprocess.Popen(args,cwd=HOST.parent,env=dict(os.environ),
+                            creationflags=subprocess.CREATE_NO_WINDOW,**options)
 
 
 def _host_exists():
@@ -118,11 +127,61 @@ def _place(ident,background):
     return ACK
 
 
-def open_table(timeout=8.):
-    """Worker thread only. True means a verified host is on a visible monitor."""
+def _launched_here(child,ident):
+    """Bind only our still-running child or its verified Windows venv interpreter."""
+    if child.poll() is not None:return False
+    _,pid,created=ident
+    if pid==child.pid:return True
+    # A Windows venv redirector may stay alive as the Python host's parent.
+    # Require the exact command, including this launch's unique argument.
+    if sys.prefix==sys.base_prefix:return False
+    try:
+        host=psutil.Process(pid)
+        return (host.ppid()==child.pid and host.create_time()==created
+                and host.cmdline()[1:]==child.args[1:] and child.poll() is None)
+    except (OSError,psutil.Error):
+        return False
+
+
+def _resume_ready(ident,background):
+    """A hidden or minimized HWND is not a rendering background table."""
+    u=C.windll.user32
+    h=W.HWND(ident[0])
+    r=W.RECT()
+    if not u.IsWindowVisible(h) or u.IsIconic(h) or not u.GetClientRect(h,C.byref(r)):
+        return False
+    if r.right<930 or r.bottom<500:return False
+    if not background:return _reachable(h)
+    return (u.GetWindowRect(h,C.byref(r)) and r.right>r.left and r.bottom>r.top
+            and r.right<=u.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+
+
+def _resume_table(deadline,background):
+    # Never adopt, move, restore or close a table that won a startup race.
+    conflict='牌桌已更换 · 自动已停止，请重新启用'
+    if table_id() or _host_exists():raise RuntimeError(conflict)
+    if monotonic()>=deadline:raise RuntimeError('牌桌未就绪，请重试')
+    child=_launch(resume=True,background=background)
+    while monotonic()<deadline:
+        code=child.poll()
+        if code==DUPLICATE:raise RuntimeError(conflict)
+        if code is not None:raise RuntimeError(f'独立牌桌启动失败，退出码 {code}')
+        ident=table_id()
+        if ident:
+            if not _launched_here(child,ident):raise RuntimeError(conflict)
+            if _resume_ready(ident,background):
+                if table_id()!=ident or child.poll() is not None:raise RuntimeError(conflict)
+                return ident
+        sleep(.12)
+    raise RuntimeError('牌桌未就绪，请重试')
+
+
+def open_table(timeout=8.,*,resume=False,background=False):
+    """Manual open returns True. Unattended restart returns the new host identity."""
     if not _opening.acquire(False):raise RuntimeError('正在打开独立牌桌，请稍候')
     try:
         deadline=monotonic()+timeout
+        if resume:return _resume_table(deadline,background)
         child=None
         launches=0
         while monotonic()<deadline:

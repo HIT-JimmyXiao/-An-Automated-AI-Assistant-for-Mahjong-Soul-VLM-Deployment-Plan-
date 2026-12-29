@@ -33,6 +33,8 @@ _SKIP_SHAPES = (np.array([
 
 _DRAW_SHAPE = (np.array((0, 0x0c18, 0x0c38, 0x2c1c, 0x2c74, 0x7d3c, 0, 0))
                [:, None] >> np.arange(15, -1, -1)) & 1
+_KAN_SHAPE = (np.array((0, 0, 0x02c0, 0x0740, 0x07e0, 0x07c0, 0x0020, 0))
+              [:, None] >> np.arange(15, -1, -1)) & 1
 _WIN_SHAPE = (np.array((0,0,0x0300,0x0f00,0x0378,0x07f8,0x0fd8,0x0578,0,0,0,0))
               [:,None] >> np.arange(15,-1,-1)) & 1
 
@@ -66,18 +68,21 @@ def _action(a, x, full):
     # Fixed spacing from the skip banner. Each action needs both high-contrast
     # text in the upper half and a solid backing in the expected hue.
     B, G, R = cv2.split(a[980:1097, x-122:x+122].astype(np.int16))
-    # The first-turn abort button is mauve. Its two pale glyphs are dimmer
-    # than the other buttons. Require both their layout and the backing,
-    # not just a purple hue also shared by the single-character kan button.
-    if abs(x - 1347) <= 6:
-        mauve = (B-G > 22) & (R-G > 22) & (abs(B-R) < 20) & (B > 88)
-        if mauve[-24:].mean() > .45 and mauve.sum() > 5800:
-            blue, green, red = cv2.split(a[965:1093, x-112:x+112])
-            strokes = ((blue > 155) & (red > 143) & (green > 121)).astype(np.uint8)
-            bits = cv2.resize(strokes*255, (16, 8), interpolation=cv2.INTER_AREA) > 80
-            if (min(strokes[:, :112].sum(), strokes[:, 112:].sum()) > 1350
-                    and np.count_nonzero(bits != _DRAW_SHAPE) <= 15):
-                return '流局'
+    # WebGL 槓 can be redder than blue. Distinguish its single glyph from
+    # the two glyphs of 流局 on a similar mauve backing.
+    mauve = (B-G > 22) & (R-G > 22) & (abs(B-R) < 20) & (B > 88)
+    base, pixels = mauve[-24:].mean(), mauve.sum()
+    if base > .45 and pixels > 5800:
+        blue, green, red = cv2.split(a[965:1093, x-112:x+112])
+        strokes = ((blue > 155) & (red > 143) & (green > 121)).astype(np.uint8)
+        bits = cv2.resize(strokes*255, (16, 8), interpolation=cv2.INTER_AREA) > 80
+        halves = min(strokes[:, :112].sum(), strokes[:, 112:].sum())
+        if (abs(x - 1347) <= 6 and halves > 1350
+                and np.count_nonzero(bits != _DRAW_SHAPE) <= 15):
+            return '流局'
+        if (base > .55 and pixels > 8500 and halves > 900
+                and np.count_nonzero(bits != _KAN_SHAPE) <= 7):
+            return '杠'
     ink = (B > 115) & (G > 153) & (R > 104) & (B+G+R > 458)
     if ink[:96, 30:-30].sum() < 1080:
         return None
@@ -125,26 +130,48 @@ def buttons(a, full):
     return out
 
 
+def _prompt_points(src):
+    """Read all visible banners in canvas pixels, without inferring legality."""
+    from vision import normalized, WaitForTable
+    if not isinstance(src, np.ndarray) or src.ndim != 3 or src.shape[2] != 3:
+        return {}
+    try:
+        a, edge = normalized(src)
+    except WaitForTable:
+        return {}
+    raw = buttons(a, own_turn(a))
+    return {name: _map(src, edge, *point) for name, point in raw.items()}
+
+
+def verify_kan_prompt(before, current, offered, label, point):
+    """A stable skip or pon pixel alone cannot verify a multi-action offer."""
+    action = '杠' if label.startswith(('大明杠', '暗杠', '加杠', '杠')) else next(
+        (name for name in ('跳过', '碰', '吃', '立直') if label.startswith(name)), None)
+    if not {'杠', '跳过', action}.issubset(offered):
+        return False
+    old, new = _prompt_points(before), _prompt_points(current)
+    if old.keys() != new.keys() or not set(offered).issubset(new):
+        return False
+
+    def near(p, q):
+        return bool(p and q and max(abs(x-y) for x, y in zip(p, q)) <= 12)
+
+    return near(point, new[action]) and all(near(old[k], new[k]) for k in old)
+
+
 def prompt_fallback(src):
     """Resolve only an unambiguous win/skip pair on a confirmed table frame.
 
     No hand detection is needed. The caller is still responsible for checking
     room identity and matching a second frame before sending any input.
     """
-    from vision import normalized, WaitForTable
-    if not isinstance(src, np.ndarray) or src.ndim != 3 or src.shape[2] != 3:
-        return '', None
-    try:
-        a, edge = normalized(src)
-    except WaitForTable:
-        return '', None
-    raw = buttons(a, own_turn(a))
+    raw = _prompt_points(src)
     if len(raw) < 2:
         return '', None
     # Prefer a visible winning action over passing, even if the hand classifier
     # missed an occluded tile. Unknown colors cannot trigger any action.
     name = '自摸' if '自摸' in raw else '荣和' if '荣和' in raw else '跳过'
-    dest = _map(src, edge, *raw[name])
+    dest = raw[name]
     return (name, dest) if dest else ('', None)
 
 

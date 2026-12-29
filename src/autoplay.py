@@ -447,6 +447,12 @@ class Session:
                     self.pair=None
                     self.status='手牌或轮次变化，取消重试'
                     return False
+            if len(key)>9 and '杠' in key[9] and label not in WINS:
+                from table_targets import verify_kan_prompt
+                if not verify_kan_prompt(img,current,key[9],label,point):
+                    self.pair=None
+                    self.status='目标移动，重新识别'
+                    return False
         attempt=self.retries+1 if repeat else 0
         if label.startswith(('切','立直切')) or label in WINS or skipping:
             point=retry_point(point,attempt,img.shape[0])

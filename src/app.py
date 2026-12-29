@@ -108,17 +108,25 @@ class Editor(QDialog):
 class OpenTable(QThread):
     """Waiting for the previous WebEngine host to exit must not block F8 or the UI."""
     error=''
+    resume=False
+    background=False
+    opened=None
     def run(self):
         try:
             from table_link import open_table
-            if not open_table():self.error='牌桌没有就绪，请重新打开'
+            if self.resume:
+                self.opened=open_table(resume=True,background=self.background)
+            elif not open_table():self.error='牌桌没有就绪，请重新打开'
         except Exception as exc:
             self.error=str(exc) or '未能打开独立牌桌'
 
 
 class Window(QWidget):
-    def __init__(self,cpu=False,folder=None):
+    def __init__(self,cpu=False,folder=None,guard=None):
         super().__init__();self.setWindowTitle(ui('雀魂读牌台  ·  RiichiDesk'));self.setWindowIcon(icon())
+        self.guard=guard
+        self.restarting=False
+        self.resume_background=False
         self.writer=Writer(folder);self.reader=Reader(cpu);self.reader.result.connect(self.on_result)
         self.tag=-1;self.src='暂停';self.data=None;self.b=None;self.rep=None;self.closing=False
         self.auto=None;self.auto_signature=None
@@ -215,28 +223,35 @@ class Window(QWidget):
     def notice(self,text,tip=None):
         self.auto_note.setText(text)
         self.auto_note.setToolTip(tip or text)
-    def open_host(self):
+    def open_host(self,*,resume=False):
         if self.opener is not None or self.closing:return
         self.host_btn.setEnabled(False);self.bg_btn.setEnabled(False)
         self.host_btn.setText('正在打开…')
         self.notice('正在打开或找回独立牌桌…')
         self.opener=OpenTable(self)
+        self.opener.resume=resume
+        self.opener.background=self.resume_background
         self.opener.finished.connect(self.host_ready)
         self.opener.start()
     def host_ready(self):
         from table_link import table_id,host_alive
         error=self.opener.error
+        resume,opened=self.opener.resume,self.opener.opened
         self.opener.deleteLater();self.opener=None
         if self.closing:return
         self.host_btn.setEnabled(True);self.bg_btn.setEnabled(True)
         self.host_btn.setText('打开独立牌桌')
         ident=table_id()
+        if resume and ident and opened!=ident:
+            self.transition('实时',reason='牌桌已更换 · 自动已停止，请重新启用')
+            return
         if (self.auto and self.auto.target and ident!=self.auto.target
                 and (ident or not host_alive(self.auto.target))):
             self.transition('实时',reason='牌桌已更换 · 自动已停止，请重新启用')
         if error or not ident:
-            if self.start_when_ready:self.transition('实时')
+            if self.start_when_ready and (not self.guard or ident):self.transition('实时')
             error=error or '牌桌未就绪，请重试'
+            if self.start_when_ready:error+=' · 等待自动重启'
             self.host_btn.setToolTip(error)
             self.notice(error)
             return
@@ -256,15 +271,19 @@ class Window(QWidget):
     def apply_wind(self,index):
         self.reader.wind=index-1
         if self.src in ('实时','截图'):self.recalc()
-    def toggle_auto(self):
+    def toggle_auto(self,*,resume=False):
         if self.auto or self.start_when_ready:
             self.transition('实时');return
         from table_link import table_id
         ident=table_id()
+        if ident and resume:
+            self.transition('实时',reason='牌桌已更换 · 自动已停止，请重新启用')
+            return
         if not ident or self.opener is not None:
             self.start_when_ready=True
             self.room.setEnabled(False);self.auto_btn.setText('取消启动  F8')
-            self.open_host()
+            self.arm_guard(ident)
+            self.open_host(resume=resume)
             return
         self.begin_auto(ident)
     def begin_auto(self,ident,*,finish_after=False):
@@ -289,8 +308,39 @@ class Window(QWidget):
         self.poll_auto()
     def toggle_finish(self,checked):
         # Do not restart the reader or discard an in-progress call or riichi.
+        if self.guard and checked:self.guard.cancel()
         if self.auto:self.auto.set_finish_after(checked)
         self.poll_auto()
+    def arm_guard(self,ident):
+        if not self.guard:return
+        from table_link import parked
+        room,mode=self.room.currentData().split(' · ')
+        self.guard.arm(ident,room,mode,self.reader.cpu,parked() if ident else self.resume_background,is_en())
+    def check_guard(self):
+        g=self.guard
+        if not g:return False
+        from stall_guard import STOP_KEY
+        if g.worker and g.worker.poll()==STOP_KEY:
+            self.transition('实时')
+            return True
+        session=self.auto
+        if session and (session.finish_after.is_set() or session.stopped.is_set()):
+            if g.token:g.cancel()
+            return False
+        if not (session or self.start_when_ready):return False
+        if not g.token:self.arm_guard(session.target if session else None)
+        verified=session.log.last_verified if session and session.log else ''
+        if not g.poll(verified,g.background,is_en()):return False
+        from table_link import table_id
+        target=session.target if session else None
+        if table_id() not in (None,target):
+            self.transition('实时',reason='牌桌已更换 · 自动已停止，请重新启用')
+            return True
+        if session and session.log and session.log.last_verified!=verified:return False
+        self.restarting=True
+        g.release()
+        self.close()
+        return True
     def note_progress(self):
         self._progress_at=time.monotonic()
         self._progress_time=time.strftime('%Y-%m-%d %H:%M:%S')
@@ -300,9 +350,12 @@ class Window(QWidget):
         import ctypes
         if ctypes.windll.user32.GetAsyncKeyState(0x77)&0x8000:
             self.transition('实时');return
-        if not self.auto:return
-        if self.auto.finished.is_set():
+        if self.auto and self.auto.finished.is_set():
             self.transition('实时',reason=self.auto.status)
+            return
+        if self.check_guard():return
+        if not self.auto:
+            self.publish_auto()
             return
         armed=self.auto.finish_after.is_set()
         self.finish_btn.setChecked(armed)
@@ -323,8 +376,17 @@ class Window(QWidget):
         elif self._stalled:msg='90 秒未见进展 · '+msg
         counts=choose(f'发送 {self.auto.count} / 画面变化 {self.auto.confirmations}',
                       f'Sent {self.auto.count} / Screen changes {self.auto.confirmations}')
-        self.notice(msg,msg+'\n'+counts+'   '+self.auto.last_feedback)
+        hint=''
+        if self.guard and self.guard.token:
+            hint='\n'+choose('连续 30 分钟无出牌进展时重启牌桌和读牌台','Restart both windows after 30 minutes without verified play')
+            if self._stalled:msg=choose('预计重启 ','Restart at ')+self.guard_time()+' · '+msg
+            if not self.guard.worker or self.guard.worker.poll() is not None:
+                msg='重启监控未就绪 · '+msg
+        self.notice(msg,msg+'\n'+counts+'   '+self.auto.last_feedback+hint)
         self.publish_auto()
+    def guard_time(self):
+        deadline=time.time()+self.guard.deadline-time.monotonic()
+        return time.strftime('%H:%M:%S',time.localtime(round(deadline)))
     def publish_auto(self):
         import json
         session=self.auto
@@ -332,6 +394,10 @@ class Window(QWidget):
                    sent=session.count if session else 0,changes=session.confirmations if session else 0,
                    finish_after=bool(session and session.finish_after.is_set()),
                    status=session.status if session else self.stop_reason or '已关闭',last=session.last_feedback if session else '')
+        if self.guard:
+            active=bool(self.guard.token and self.guard.worker and self.guard.worker.poll() is None)
+            state.update(watchdog=active,watchdog_waiting=self.start_when_ready,
+                         watchdog_deadline=self.guard_time() if active else None)
         if session:
             state.update(room=session.lobby.room,seen_title=session.lobby.seen_title,
                          room_mismatch=bool(session.lobby.mismatch),room_verified=session.lobby.confirmed,
@@ -345,9 +411,11 @@ class Window(QWidget):
             self.auto_signature=state
         except OSError:pass
     def transition(self,src,data=None,auto=None,reason=''):
+        if self.guard:self.guard.cancel()
         if self.auto:self.auto.stop()
         self.start_when_ready=False;self.host_missing_since=None;self.stop_reason=reason
         self.auto=auto
+        if auto and not auto.finish_after.is_set():self.arm_guard(auto.target)
         self.adopt_btn.hide()
         self._progress_changes=0
         self._progress_board=None
@@ -358,7 +426,7 @@ class Window(QWidget):
         self.auto_btn.setObjectName('stop' if auto else '')
         self.auto_btn.style().unpolish(self.auto_btn);self.auto_btn.style().polish(self.auto_btn)
         self.room.setEnabled(not auto);self.style_box.setEnabled(not auto)
-        self.finish_btn.setEnabled(bool(auto));self.finish_btn.setChecked(False)
+        self.finish_btn.setEnabled(bool(auto));self.finish_btn.setChecked(bool(auto and auto.finish_after.is_set()))
         self.finish_btn.setText('本场结束后停止')
         self.notice(reason or ('自动已关闭   ·   段位场使用违规辅助有账号处罚风险' if not auto else '核对雀魂窗口…'))
         self.footer.setText('余局收益与放铳风险为估计值 · 悬停候选看计算明细' if self.style_name()=='攻守期望' else '原两摸算法 · 未扣放铳损失')
@@ -453,7 +521,9 @@ class Window(QWidget):
                 if board!=self._progress_board:
                     self._progress_board=board
                     self._last_board_change=time.strftime('%Y-%m-%d %H:%M:%S')
-                    if self.auto.lobby.confirmed and b.riichi[0]:self.note_progress()
+                    if self.auto.lobby.confirmed and b.riichi[0]:
+                        self.note_progress()
+                        if self.guard and not (b.warnings or b.missing or b.check()):self.guard.riichi(b)
             if self.written!=b.signature() or now-self.last_write>1.5:
                 self.writer.publish(self.src,b,r,self.style_name());self.written=b.signature();self.last_write=now
             self.update_info(b,r,device)
@@ -503,15 +573,21 @@ class Window(QWidget):
                 now=time.monotonic()
                 if self.host_missing_since is None:self.host_missing_since=now
                 if now-self.host_missing_since>1.2 and not host_alive(target):
-                    self.transition('实时',reason='牌桌已关闭或更换 · 自动已停止')
+                    if self.guard and self.guard.token and not table_id():
+                        self.auto.status='牌桌已关闭 · 等待自动重启'
+                    else:self.transition('实时',reason='牌桌已关闭或更换 · 自动已停止')
             else:
                 self.host_missing_since=None
                 if self.opener is None:keep_rendering(target)
-        self.bg_btn.setText('显示牌桌' if parked() else '转到后台')
+        background=parked()
+        if self.guard and self.guard.token and self.auto and self.host_missing_since is None:
+            self.guard.background=background
+        self.bg_btn.setText('显示牌桌' if background else '转到后台')
         if self.src=='实时' and self.last_ok and time.monotonic()-self.last_ok>5:
             self.on_result(self.tag,'画面已超时，等待重新确认',None,None,'')
     def closeEvent(self,event):
         if not self.closing:
+            if self.guard and not self.restarting:self.guard.cancel()
             self.closing=True;self.timer.stop();self.watch.stop()
             self.placement.stop();self.copy_reset.stop()
             self.reader.finish();self.writer.publish('已关闭')
@@ -520,13 +596,13 @@ class Window(QWidget):
             self.setEnabled(False)
             self.notice('正在关闭读牌台…')
             from table_link import parked,park
-            if parked():park(False)
+            if not self.restarting and parked():park(False)
             self.auto=None;self.publish_auto()
         if self.reader.isRunning() or (self.opener and self.opener.isRunning()):
             event.ignore();QTimer.singleShot(100,self.close)
         else:event.accept();QApplication.instance().quit()
 
-def panel_lock():
+def panel_lock(*,resume=False):
     """A second launch during shutdown waits until the old panel releases its lock."""
     import ctypes as C
     from ctypes import wintypes as W
@@ -540,6 +616,7 @@ def panel_lock():
         if not handle:raise C.WinError(C.get_last_error())
         if C.get_last_error()!=183:return handle
         kernel.CloseHandle(W.HANDLE(handle))
+        if resume:return None
         target=u.FindWindowW(None,'雀魂读牌台  ·  RiichiDesk') or u.FindWindowW(None,'Mahjong Soul  ·  RiichiDesk')
         if target:
             h=W.HWND(target)
@@ -556,6 +633,8 @@ def main():
     arg=argparse.ArgumentParser(description='RiichiDesk · 雀魂读牌台')
     arg.add_argument('--lang',choices=['zh','en'],help='Interface language / 界面语言')
     arg.add_argument('--cpu',action='store_true',help='CPU only / 仅使用 CPU')
+    arg.add_argument('--resume',help=argparse.SUPPRESS)
+    arg.add_argument('--background',action='store_true',help=argparse.SUPPRESS)
     arg.add_argument('--room',choices=('silver','bronze'),default='silver',
                      help='Target ranked room / 目标段位房间')
     group=arg.add_mutually_exclusive_group();group.add_argument('--image');group.add_argument('--demo',action='store_true')
@@ -567,11 +646,19 @@ def main():
     app=QApplication([sys.argv[0]]);app.setStyle('Fusion');app.setStyleSheet(CSS)
     saved=QSettings('RiichiDesk','Desktop').value('language','zh')
     set_language(cfg.lang or ('en' if saved=='en' else 'zh'))
-    handle=panel_lock()
+    from stall_guard import Guard,channel,authorized
+    page=channel()
+    handle=panel_lock(resume=bool(cfg.resume))
     if not handle:return 0
-    win=Window(cpu=cfg.cpu);win.show()
+    if cfg.resume and not authorized(page,cfg.resume):return 0
+    win=Window(cpu=cfg.cpu,guard=Guard(page))
+    if cfg.resume:
+        win.setAttribute(Qt.WA_ShowWithoutActivating)
+        win.resume_background=cfg.background
+    win.show()
     if cfg.auto_east or cfg.auto_south:
-        win.room.setCurrentIndex(2*int(cfg.room=='bronze')+int(cfg.auto_south));win.toggle_auto()
+        win.room.setCurrentIndex(2*int(cfg.room=='bronze')+int(cfg.auto_south))
+        win.toggle_auto(resume=bool(cfg.resume))
     elif cfg.demo:win.sample()
     elif cfg.image:win.transition('截图',str(Path(cfg.image).resolve()))
     elif not cfg.paused:win.toggle()

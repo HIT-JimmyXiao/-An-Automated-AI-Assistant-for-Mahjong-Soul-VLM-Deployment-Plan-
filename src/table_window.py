@@ -24,11 +24,11 @@ class Page(QWebEnginePage):
 class Table(QWebEngineView):
     closed=pyqtSignal()
 
-    def __init__(self,profile):
+    def __init__(self,profile,language='zh'):
         super().__init__()
         self.closing=False
         self.home=None
-        title=TITLE_EN if sys.argv[1:]==['--lang','en'] else TITLE
+        title=TITLE_EN if language=='en' else TITLE
         self.setWindowTitle(title)
         self.setPage(Page(profile,self))
         self.setContextMenuPolicy(Qt.NoContextMenu)
@@ -161,7 +161,36 @@ def _acquire(name):
     return handle
 
 
+def _show_table(table,screen,resume):
+    """Start a resumed table without activating the user's desktop window."""
+    if resume:
+        table.setAttribute(Qt.WA_ShowWithoutActivating,True)
+    table.winId();table.windowHandle().setScreen(screen)
+    available=screen.availableGeometry()
+    if not resume:
+        table.setGeometry(available.adjusted(48,60,-48,-40))
+        table.showMaximized()
+        return
+    # A native maximize can activate the window. Use a normal, nearly
+    # full-screen client instead and park it before the first visible show.
+    rect=available.adjusted(12,36,-12,-12)
+    if resume=='background':
+        table.home=(rect,True)
+        rect=rect.translated(screen.geometry().left()-rect.right()-128,0)
+    table.setGeometry(rect)
+    table.show()
+    if resume=='background':
+        # Reapply parking in physical pixels after Qt has settled the DPI.
+        table.place(True)
+
+
 def main():
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--lang',choices=('zh','en'),default='zh')
+    parser.add_argument('--resume',choices=('visible','background'))
+    parser.add_argument('--launch-id',help=argparse.SUPPRESS)
+    args=parser.parse_args()
     handle=_acquire(MUTEX)
     if not handle:return DUPLICATE
     try:C.windll.user32.SetProcessDpiAwarenessContext(C.c_void_p(-4))
@@ -173,12 +202,10 @@ def main():
     folder=Path(os.environ['LOCALAPPDATA'])/'RiichiDesk'/'WebProfile'
     profile.setPersistentStoragePath(str(folder))
     profile.setCachePath(str(folder/'Cache'))
-    table=Table(profile)
+    table=Table(profile,args.lang)
     table.closed.connect(app.quit)
     screen=min(app.screens(),key=lambda s:s.geometry().left())
-    table.winId();table.windowHandle().setScreen(screen)
-    table.setGeometry(screen.availableGeometry().adjusted(48,60,-48,-40))
-    table.showMaximized()
+    _show_table(table,screen,args.resume)
     table.load(QUrl(URL))
     from PyQt5 import sip
     try:return app.exec_()

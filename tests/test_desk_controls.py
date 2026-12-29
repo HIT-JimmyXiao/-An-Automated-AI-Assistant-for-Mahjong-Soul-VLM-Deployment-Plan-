@@ -52,6 +52,107 @@ class DeskControls(unittest.TestCase):
         self.assertIsNone(self.w.opener)
         self.assertTrue(self.w.host_btn.isEnabled())
 
+    def install_guard(self):
+        import stall_guard as sg
+        worker=patch('stall_guard.launch')
+        launch=worker.start()
+        self.addCleanup(worker.stop)
+        launch.return_value.poll.return_value=None
+        self.w.guard=sg.Guard(bytearray(sg._RECORD.size))
+        return self.w.guard
+
+    def test_verified_discard_beats_timeout_and_dialog_changes_do_not(self):
+        g=self.install_guard()
+        w=self.w
+        w.room.setCurrentIndex(3)
+        with patch.object(w,'close') as close:
+            w.auto_btn.click()
+            self.assertTrue(self.latest()['watchdog'])
+            self.assertEqual(g.args[-3:],('bronze','south',0))
+            g.deadline=time.monotonic()-1
+            w.auto.log.last_verified='verified'
+            w.poll_auto()
+            close.assert_not_called()
+            self.assertGreater(g.deadline-time.monotonic(),1799)
+            g.deadline=time.monotonic()-1
+            w.auto.confirmations+=1
+            w.poll_auto()
+            close.assert_called_once()
+            self.assertTrue(w.restarting)
+
+    def test_schedule_stop_disarms_guard_and_cancel_restarts_clock(self):
+        g=self.install_guard()
+        w=self.w
+        w.auto_btn.click()
+        old=g.token
+        g.deadline=time.monotonic()-1
+        with patch.object(w,'close') as close:
+            w.finish_btn.click()
+            self.assertFalse(self.latest()['watchdog'])
+            self.assertIsNone(g.token)
+            w.poll_auto()
+            w.finish_btn.click()
+            self.assertNotEqual(g.token,old)
+            self.assertGreater(g.deadline-time.monotonic(),1799)
+            w.auto_btn.click()
+            self.assertIsNone(g.token)
+            self.assertFalse(self.latest()['watchdog'])
+            close.assert_not_called()
+
+    def test_f8_wins_at_deadline_even_after_table_disappears(self):
+        g=self.install_guard()
+        w=self.w
+        w.auto_btn.click()
+        self.identity.return_value=None
+        w.check_age()
+        w.host_missing_since-=2
+        w.check_age()
+        self.assertTrue(g.token)
+        g.deadline=time.monotonic()-1
+        self.f8.return_value=0x8000
+        with patch.object(w,'close') as close:
+            w.poll_auto()
+            close.assert_not_called()
+            self.assertIsNone(g.token)
+            self.assertIsNone(w.auto)
+
+    def test_guard_does_not_claim_an_unrelated_replacement(self):
+        g=self.install_guard()
+        w=self.w
+        w.auto_btn.click()
+        self.identity.return_value=(321,203,6.)
+        g.deadline=time.monotonic()-1
+        with patch.object(w,'close') as close:
+            w.poll_auto()
+            close.assert_not_called()
+            self.assertIsNone(g.token)
+            self.assertIsNone(w.auto)
+
+    def test_unavailable_table_can_be_canceled_while_awaiting_restart(self):
+        g=self.install_guard()
+        self.identity.return_value=None
+        self.launch.side_effect=RuntimeError('启动超时')
+        self.w.auto_btn.click()
+        self.complete_open()
+        self.assertTrue(self.w.start_when_ready and g.token)
+        self.w.auto_btn.click()
+        self.assertFalse(self.w.start_when_ready or g.token)
+
+    def test_resume_binds_only_the_freshly_started_host(self):
+        g=self.install_guard()
+        self.identity.return_value=None
+        self.w.resume_background=True
+        self.launch.return_value=self.host
+        self.w.toggle_auto(resume=True)
+        self.identity.return_value=self.host
+        self.parked.return_value=True
+        self.complete_open()
+        self.launch.assert_called_once_with(resume=True,background=True)
+        self.assertEqual(self.w.auto.target,self.host)
+        self.assertTrue(g.background and g.token)
+        self.w.pause()
+        self.assertIsNone(g.token)
+
     def test_toggle_preserves_same_task_and_pending_action(self):
         w=self.w
         self.assertFalse(w.finish_btn.isEnabled())
