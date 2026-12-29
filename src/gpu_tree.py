@@ -329,8 +329,13 @@ def simulate(board, states, stock):
             if i in pairs:
                 j=pairs[i]
                 gain,se=_paired_gain(pays[i],pays[j])
-                comparison=dict(paired_delta=gain,paired_se=se)
-                if gain>max(FLUSH_MIN_GAIN,2*se):chosen=j
+                win_delta=float(means[j,0]-means[i,0])
+                # Pay for the lost chance to finish before chasing a flush.
+                # Keep the paired net-point estimate and its error separate.
+                win_cost=1800.*max(0.,-win_delta)
+                comparison=dict(paired_delta=gain,paired_se=se,
+                                paired_win_delta=win_delta,paired_win_cost=win_cost)
+                if gain>max(FLUSH_MIN_GAIN,2*se)+win_cost:chosen=j
             paths,row,avg=out[chosen],rows[chosen],means[chosen]
             hist=np.bincount(paths[:,1],minlength=row[34]+1)
             c['gpu_ready']=1-float(hist[0])/trials

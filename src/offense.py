@@ -93,11 +93,15 @@ def _tenpai(b, c, stock, hand, bonus, reds, survive, pre, ron):
         prob += alive * a / pool
         ev += alive * av / pool
         alive *= cont * (1 - a / pool)
-    return prob, ev
+    ura = 0.
+    if c['action'] == '立直' and b.indicators:
+        from ura import ura_gain
+        ura = ura_gain(b, hand, stock, reds, rows, bonus, survive, pre, ron)
+    return prob, ev + ura, ura
 
 
 def _consider(best, times, survive, pre, pool, rates, declare):
-    """Best net plan at each possible time of reaching tenpai.
+    """Choose by net points plus win preference at each future tenpai time.
 
     Gross payouts omit our new stick. Only declaration paths that fail to
     win pay that stick, with the same timing and survival as the payout.
@@ -109,7 +113,9 @@ def _consider(best, times, survive, pre, pool, rates, declare):
     for k in range(len(survive) - 1, pre - 1, -1):
         if k in times and (not declare or len(survive) - k - 1 >= 4):
             cost = 1000 * (1. - p) if declare else 0.
-            plan = (v - cost, -cost, p, v)
+            # Match finish.cuh. Return only gross payout and actual stick
+            # cost to the caller, never this preference as part of EV.
+            plan = (v - cost + 600*p, -cost, p, v)
             if k not in best or plan > best[k]:
                 best[k] = plan
         a, av = (ts, tv) if (k - pre) % 4 == 0 else (rs, rv)
@@ -581,9 +587,9 @@ def project(board, candidate, stock, ron_model=True):
     bonus = [INDEX[dora(t)] for t in b.indicators]
     reds = {INDEX[t] for t in ('0m', '0p', '0s') if t not in b.visible()}
     sh = c['shanten']
-    deposit = 0.
+    deposit = ura = 0.
     if sh == 0:
-        prob, ev = _tenpai(b, c, stock, hand, bonus, reds, survive, pre, ron_model)
+        prob, ev, ura = _tenpai(b, c, stock, hand, bonus, reds, survive, pre, ron_model)
         routes = _ready_routes(b, c, hand)
     else:
         coverage, value, routes, ron_share, reach = _route_model(b, hand, stock, sh, turns, bonus, ron_model)
@@ -614,5 +620,5 @@ def project(board, candidate, stock, ron_model=True):
                 deposit=(1-w)*deposit+w*term['cost']
         if not b.open_hand():
             routes.append('门清立直潜力' if deposit else '门清')
-    return dict(long_ev=ev, future_deposit=deposit, projected_value=round(ev/prob) if prob else 0,
+    return dict(long_ev=ev, ura_ev=ura, future_deposit=deposit, projected_value=round(ev/prob) if prob else 0,
                 projected_win=prob, routes=routes)

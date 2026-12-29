@@ -269,12 +269,12 @@ def wind_preference(states,stock):
     groups={}
     for pos,c in states:
         t=c['discard']
-        if (t not in ('1z','2z','3z','4z') or c['loss'] or pos.hand.count(t)!=1
+        if (not t or t[1]!='z' or c['loss'] or pos.hand.count(t)!=1
                 or c['shanten']<1 or c.get('utility') is None or c['risk_weight']>.01
                 or pos.riichi[0] or '国士无双' in c['routes'] or '七对' in c['routes']):
             continue
         w=INDEX[t]-27
-        role=int(w==pos.round)+int(w==pos.seat)
+        role=1 if w>=4 else int(w==pos.round)+int(w==pos.seat)
         groups.setdefault(id(pos),[]).append((role,stock[27+w],w,pos,c))
     for options in groups.values():
         for role,left,w,pos,c in sorted(options,key=lambda v:v[0]):
@@ -289,7 +289,7 @@ def wind_preference(states,stock):
             # the omitted chance of calling the third copy after pairing.
             spread=sum(x.get('terminal',{}).get('se',0.)**2 for x in (c,better))**.5
             if c['utility']-better['utility']>min(80.,12.*role+2*spread):continue
-            reason=('连风' if role==2 else '自风' if w==pos.seat else '场风')+HONORS[w]
+            reason=('三元' if w>=4 else '连风' if role==2 else '自风' if w==pos.seat else '场风')+HONORS[w]
             c['wind_reason']=f"{reason}还剩 {left} 张未见，{better['label']}不损失进张"
             adjust=min(0.,better['utility']-c['utility']-role)
             c['wind_adjustment']=adjust
@@ -333,6 +333,8 @@ def strategy(b,states,stock,report):
         c.update(attack=attack,shape_adjustment=shape,win_preference=win_preference,
                  deal_loss=loss,risk_weight=weight,deposit=stake,draw_bonus=draw_bonus,
                  utility=attack+draw_bonus-weight*loss-stake)
+    from speed_policy import apply
+    apply(b,states,stock,report)
     wind_preference(states,stock)
 
 def evaluate(b,style='攻守期望'):

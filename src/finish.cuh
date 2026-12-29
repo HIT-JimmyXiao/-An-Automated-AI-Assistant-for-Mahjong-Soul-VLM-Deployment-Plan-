@@ -128,11 +128,13 @@ extern "C" __global__ void finish(const Block *s,const Block *z,
                     alive*=survive[slot]*max(0.f,1.f-p[a]);
                 }
                 float cost=ri*1000.f*(1.f-ph);
-                if(ev-cost>best){
-                    best=ev-cost;
+                // Same choice as offense._consider. Payout moments stay in points.
+                float net=ev-cost,merit=net+600.f*ph;
+                if(merit>best){
+                    best=merit;
                     dst[0]=prior*ph;dst[1]=prior*ev;dst[2]=prior*cost;
                     dst[3]=1;dst[4]=prior*pm;dst[5]=prior*pc;dst[6]=prior*pr;
-                    dst[7]=prior*prior*best*best;
+                    dst[7]=prior*prior*net*net;
                 }
             }
         }

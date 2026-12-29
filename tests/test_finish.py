@@ -75,10 +75,10 @@ def cpu_finish(b, draws, drops, pre, release):
                 totals = r + totals * (1-r[0]) * survival[k]
             p, ev, mixed, pure, ron = totals
             cost = 1000*(1-p) if reach else 0.
-            if ev - cost > best:
-                best = ev - cost
+            if ev - cost + 600*p > best:
+                best = ev - cost + 600*p
                 out[:] = [prior*p, prior*ev, prior*cost, 1., prior*mixed,
-                          prior*pure, prior*ron, (prior*best)**2]
+                          prior*pure, prior*ron, (prior*(ev-cost))**2]
     return out
 
 

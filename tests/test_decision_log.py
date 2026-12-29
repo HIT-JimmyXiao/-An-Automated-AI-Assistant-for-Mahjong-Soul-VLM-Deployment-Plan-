@@ -56,6 +56,20 @@ class LogTests(unittest.TestCase):
         self.assertIsNone(self.log.observed('切1万', None))
         self.assertEqual(self.path.stat().st_size, 0)
 
+    def test_speed_and_points_are_separate_scalars(self):
+        scores = dict(projected_win=.31, win2=.08, ready2=.8, ev=300., ura_ev=55.,
+                      deal_loss=37., deposit=0., tempo_bonus=310., win_bonus=232.,
+                      tenpai_bonus=100., riichi_bonus=0., call_bonus=0.,
+                      feed_penalty=2., tempo_limit=20., call_pace=.42, call_exposure=.03)
+        self.option.update(scores, call_pressure={'feed': [1.] * 34}, extra='unwanted')
+        self.send()
+        row = self.rows()[0]['options'][0]
+        self.assertEqual(row['action'], '切牌')
+        self.assertEqual({k: row[k] for k in scores}, scores)
+        self.assertEqual(row['long_ev'], 569.75)
+        self.assertNotIn('call_pressure', row)
+        self.assertNotIn('extra', row)
+
     def test_bounded_whitelist_and_snapshot_isolation(self):
         self.report['options'] *= 20
         self.report['timing'] = dict(capture_ms=25.7, read_ms=90.0, cache_hit=True,

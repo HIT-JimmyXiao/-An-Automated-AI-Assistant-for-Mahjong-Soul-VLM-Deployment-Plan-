@@ -44,13 +44,36 @@ def ev_text(c):
     return '—' if c['ev'] is None else f"{c['ev']:,.1f}"
 def win_text(c):
     return '—' if c['ev'] is None else f"{c['win2']:.1%}"
+def _preference_lines(c):
+    lines=[]
+    if c.get('ura_ev'):
+        lines.append(choose(f"余局毛期望已含本次立直的预计里宝收益 +{c['ura_ev']:.0f} 点",
+                            f"Gross EV includes {c['ura_ev']:.0f} pts from estimated ura dora for declaring riichi now."))
+    if 'tempo_bonus' not in c:return lines
+    parts=[]
+    for key,zh,en in (('win_bonus','和牌','Win'),('tenpai_bonus','听牌','Tenpai'),
+                      ('riichi_bonus','立直','Riichi'),('call_bonus','鸣牌提速','Call'),
+                      ('feed_penalty','助对手鸣牌','Feeding calls'),('tempo_limit','上限扣减','Cap')):
+        value=c.get(key,0.)
+        if value:
+            if key in ('feed_penalty','tempo_limit'):value=-value
+            parts.append(f"{choose(zh,en)} {value:+.0f}")
+    if parts:
+        lines.append(choose(f"已计入速度偏好 {c['tempo_bonus']:+.0f}（仅排序）",
+                            f"Speed preference {c['tempo_bonus']:+.0f} (included in ranking only)"))
+        lines.append(' · '.join(parts))
+    if c.get('call_pace'):
+        lines.append(choose(f"对手副露相对强度 {100*c['call_pace']:.0f}/100",
+                            f"Relative opponent call pressure {100*c['call_pace']:.0f}/100"))
+    return lines
 def detail(c):
     if is_en():return _detail_en(c)
     text=c['label']+'　'+shan_name(c['shanten'])
     if 'utility' in c:
-        text+=f"　攻守估值 {ranked_text(c)} 点\n"+' · '.join(c['routes'])
+        text+=f"　攻守估值 {ranked_text(c)}\n"+' · '.join(c['routes'])
         text+=f"\n余局和率 {forecast(c)}　和牌均值 {c['projected_value']:,.0f} 点　余局毛期望 {c['long_ev']:.0f} 点"
-        text+=f"\n进攻分中含和牌偏好 +{c['win_preference']:.0f}，牌效修正 {c['shape_adjustment']:+.0f}"
+        text+=f"\n进攻分中含和牌偏好 {c['win_preference']:+.0f}，牌效修正 {c['shape_adjustment']:+.0f}"
+        for line in _preference_lines(c):text+='\n'+line
         if c.get('wind_reason'):
             text+=f"\n{c['wind_reason']}，风牌排序修正 {c['wind_adjustment']:+.1f}（已计入牌效）"
         text+=f"\n进攻 {c['attack']:.0f} − 放铳损失 {c['deal_loss']:.0f} × {c['risk_weight']:.0%}"
@@ -63,6 +86,8 @@ def detail(c):
             text+=f"\n抽样和率 {t['prob']:.2%}，其中荣和 {t['ron']:.2%} · 混一色 {t['mixed']:.2%}，清一色 {t['pure']:.2%}"
             if 'paired_delta' in t:
                 text+=f"\n染手相对常规净收益 {t['paired_delta']:+.1f} 点 · 配对标准误 {t['paired_se']:.1f} 点"
+            if 'paired_win_delta' in t:
+                text+=f"\n染手和率变化 {100*t['paired_win_delta']:+.1f} 个百分点 · 收益门槛上调 {t['paired_win_cost']:.1f} 点"
         for p in c['by_player']:
             text+=f"\n{PLAYERS[p['player']]}　估计放铳 {p['deal_in']:.1%} × {p['cost']:,} 点　{p['why']}"
     text+='\n两摸期望 '+ev_text(c)+' 点'
@@ -73,9 +98,10 @@ def detail(c):
 def _detail_en(c):
     lines=[tr(c['label'])+'  ·  '+tr(shan_name(c['shanten']))]
     if 'utility' in c:
-        lines.append(f"Net score {ranked_text(c)} pts  ·  "+' · '.join(map(tr,c['routes'])))
+        lines.append(f"Net score {ranked_text(c)}  ·  "+' · '.join(map(tr,c['routes'])))
         lines.append(f"Win chance {forecast(c)}  ·  Average win {c['projected_value']:,.0f} pts  ·  Gross EV {c['long_ev']:.0f} pts")
-        lines.append(f"Attack includes win preference +{c['win_preference']:.0f} and shape adjustment {c['shape_adjustment']:+.0f}")
+        lines.append(f"Attack includes win preference {c['win_preference']:+.0f} and shape adjustment {c['shape_adjustment']:+.0f}")
+        lines.extend(_preference_lines(c))
         if c.get('wind_reason'):
             lines.append(tr(c['wind_reason'])+f" Wind adjustment {c['wind_adjustment']:+.1f} included in shape.")
         calc=f"Attack {c['attack']:.0f} − deal-in loss {c['deal_loss']:.0f} × {c['risk_weight']:.0%}"
@@ -90,6 +116,8 @@ def _detail_en(c):
             lines.append(f"Sample win rate {t['prob']:.2%}  ·  Ron {t['ron']:.2%}  ·  Half flush {t['mixed']:.2%}  ·  Full flush {t['pure']:.2%}")
             if 'paired_delta' in t:
                 lines.append(f"Flush vs. standard {t['paired_delta']:+.1f} pts  ·  Paired standard error {t['paired_se']:.1f} pts")
+            if 'paired_win_delta' in t:
+                lines.append(f"Flush win chance {100*t['paired_win_delta']:+.1f} percentage points vs. standard  ·  Extra gain required {t['paired_win_cost']:.1f} pts")
         for p in c['by_player']:
             lines.append(f"{player_name(p['player'])}  ·  Deal-in {p['deal_in']:.1%} × {p['cost']:,} pts  ·  {tr(p['why'])}")
     lines.append(f"Two-draw EV {ev_text(c)} pts")
@@ -129,7 +157,8 @@ def _info_en(b,r,style,src,stamp):
         for j,c in enumerate(r['options'] if b.incoming>0 else r['options'][:5]):
             lines.append(f"- {tr(c['label'])} · {tr(shan_name(c['shanten']))} · Two-draw EV {ev_text(c)} pts · Ukeire {c['ukeire']}/{r['unseen']} · Win in two draws {win_text(c)} · Risk {c['risk'] if c['discard'] else '—'}")
             if 'utility' in c:
-                lines.append(f"  - Net score {ranked_text(c)} pts · Win chance {forecast(c)} · Average win {c['projected_value']:,.0f} pts · Expected deal-in loss {c['deal_loss']:.0f} pts · "+', '.join(map(tr,c['routes'])))
+                lines.append(f"  - Net score {ranked_text(c)} · Win chance {forecast(c)} · Average win {c['projected_value']:,.0f} pts · Expected deal-in loss {c['deal_loss']:.0f} pts · "+', '.join(map(tr,c['routes'])))
+                if j==0:lines.extend('  - '+line for line in _preference_lines(c))
             if c['ev'] is not None:lines.append(f"  - Tsumo {c['tsumo2']:.2%} ({c['ev_tsumo']:.2f} pts) · Ron {c['ron2']:.2%} ({c['ev_ron']:.2f} pts)")
             if j==0:
                 lines+=['  - Improving tiles  '+waits_text(c)]
@@ -169,7 +198,8 @@ def info_text(b,r,style,src,stamp):
         for j,c in enumerate(r['options'] if b.incoming>0 else r['options'][:5]):
             lines.append(f"- {c['label']} · {shan_name(c['shanten'])} · 两摸期望 {ev_text(c)} 点 · 有效 {c['ukeire']}/{r['unseen']} · 两摸内和牌 {win_text(c)} · 危险指数 {c['risk'] if c['discard'] else '—'}")
             if 'utility' in c:
-                lines.append(f"  - 攻守估值 {ranked_text(c)} 点 · 余局和率 {forecast(c)} · 和牌均值 {c['projected_value']:,.0f} · 单次放铳损失期望 {c['deal_loss']:.0f} · "+'、'.join(c['routes']))
+                lines.append(f"  - 攻守估值 {ranked_text(c)} · 余局和率 {forecast(c)} · 和牌均值 {c['projected_value']:,.0f} · 单次放铳损失期望 {c['deal_loss']:.0f} · "+'、'.join(c['routes']))
+                if j==0:lines.extend('  - '+line for line in _preference_lines(c))
             if c['ev'] is not None:lines.append(f"  - 自摸 {c['tsumo2']:.2%}（{c['ev_tsumo']:.2f} 点） · 荣和 {c['ron2']:.2%}（{c['ev_ron']:.2f} 点）")
             if j==0:
                 lines+=['  - 有效牌　'+waits_text(c)]

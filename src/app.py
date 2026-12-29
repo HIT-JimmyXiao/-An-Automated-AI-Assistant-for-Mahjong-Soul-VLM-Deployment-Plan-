@@ -145,7 +145,7 @@ class Window(QWidget):
         self.wind.setMinimumWidth(91);self.wind.setToolTip('自动识别东场与南场，延长局可手动指定')
         self.wind.currentIndexChanged.connect(self.apply_wind);bar.addWidget(self.wind)
         self.style_box=QComboBox();self.style_box.addItems(['攻守期望','期望得点','自摸期望']);self.style_box.setMinimumWidth(94)
-        self.style_box.setToolTip('攻守期望考虑余巡、役种、立直与放铳。期望得点和自摸期望保留原两摸算法供对照。');self.style_box.currentIndexChanged.connect(self.recalc)
+        self.update_style_tip();self.style_box.currentIndexChanged.connect(self.recalc)
         bar.addWidget(self.style_box)
         self.go=button('开始读屏',self.toggle,'只读可见的雀魂游戏客户区 · 本窗口按空格也可切换')
         bar.addWidget(self.go)
@@ -205,6 +205,10 @@ class Window(QWidget):
         self.copy_reset.timeout.connect(lambda:self.copybtn.setText('复制快照'))
         self.pause()
     def style_name(self):return self.style_box.currentData()
+    def update_style_tip(self):
+        self.style_box.setToolTip(choose(
+            '攻守期望兼顾打点、和牌、有效听牌和放铳。对手频繁副露时，更重视速度。\n期望得点和自摸期望仍按两摸计算。',
+            'Balanced weighs payout, wins, live waits and deal-in risk. Frequent calls by opponents favor faster hands.\nPoints EV and Tsumo EV use two draws.'))
     def switch_language(self):
         code=choose('en','zh')
         set_language(code)
@@ -213,6 +217,7 @@ class Window(QWidget):
         self.language.setText(choose('English','中文'))
         for cls in (QLabel,QPushButton,QComboBox):
             for item in self.findChildren(cls):item.retranslate()
+        self.update_style_tip()
         # Redraw and refresh exports without resubmitting a hand or restarting autoplay.
         self.panel.update()
         if self.rep and self.b and not self.rep.get('error') and (
@@ -478,6 +483,9 @@ class Window(QWidget):
         if is_en():
             intro=('Utility blends long-horizon gross EV (88%) and two-draw EV (12%) with hand shape, win preference, and endgame tenpai. Weighted deal-in losses and the net riichi cost are deducted. The cost column is unweighted.' if smart else
                    'Expected points include both tsumo and ron opportunities over the next two draws.')
+        if smart:
+            intro+=choose(' 速度偏好已计入排序，优先有活张的听牌和有收益的立直。对手副露越频繁，越重视抢先和牌。速度分不计入期望得点。',
+                          ' Ranking favors live waits and worthwhile riichi, with more urgency when opponents call often. Speed adjustments are excluded from points EV.')
         body=['<h3>'+choose('所有合法操作与后续弃牌','Legal moves and follow-up discards')+'</h3>',
               '<p>'+intro+'</p>',
               '<table width="100%" cellspacing="1" cellpadding="6"><tr bgcolor="#daebe6">']

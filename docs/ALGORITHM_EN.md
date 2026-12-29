@@ -83,7 +83,7 @@ The [scheduler](../src/gpu_tree.py) samples eligible branches at two or more sha
 
 1. **Common walls.** A fixed seed generates physical draws without replacement in a `[trajectories, depth]` array. Candidates share the same rows. Red fives carry a separate flag. [rollout.cu](../src/rollout.cu) computes shanten from [base-five lookup tables](../src/suit_table.py). The regular policy reuses first-draw enumeration when available. Deeper decisions preserve the best shanten and use local connections, pairs and dora to choose a discard.
 2. **First tenpai.** `gpu_hist[0]` counts paths that never reach tenpai. Other bins give the personal draw on which tenpai first becomes possible. [finish.cuh](../src/finish.cuh) replays each sampled path only to this point. It evaluates discards and waits without seeing future sampled draws. [payout.cuh](../src/payout.cuh) scores tsumo and ron, each with and without riichi.
-3. **Flush comparison.** A second policy favors one suit when it has at least seven tiles including fixed groups, at most $\min(3,s)$ tiles belong to other numbered suits, and no fixed group conflicts. Here $s$ is shanten. Let $d_j$ be the flush policy's net gain over the regular policy on wall $j$. The entire flush policy is selected only if $\bar d>\max(3,2\,\mathrm{SE}(d))$. Selecting a winner on each path would overstate the achievable return.
+3. **Flush comparison.** A second policy favors one suit when it has at least seven tiles including fixed groups, at most $\min(3,s)$ tiles belong to other numbered suits, and no fixed group conflicts. Here $s$ is shanten. Let $d_j$ be the flush policy's net gain over the regular policy on wall $j$ and $\Delta p$ its change in mean win probability. The entire flush policy is selected only if $\bar d>\max(3,2\,\mathrm{SE}(d))+1800\max(0,-\Delta p)$. For example, a five percentage point drop in win probability requires an extra 90 points of expected gain. Selecting a winner on each path would overstate the achievable return.
 4. **Blending.** With a histogram, the first-tenpai estimate mixes 60% simulated mass and 40% shanten-transition mass, accounting for the hand ending early. If $n$ terminal samples reached tenpai, a second weight $w=0.82n/(n+96)$ blends the terminal estimate with that prior for win probability, gross receipts and future riichi cost. Both steps share samples, so their agreement is not independent validation.
 
 ## 6. Opponent behavior and ranking
@@ -95,12 +95,19 @@ The [defense model](../src/defense.py) estimates what the player risks paying on
 Apart from special handling such as an immediate ron, the [ranking function](../src/expectation.py) uses
 
 $$
-U=0.88E_{\rm long}+0.12E_{\rm two}+1000P_{\rm win}+S+B-\lambda L-D.
+U=0.88E_{\rm long}+0.12E_{\rm two}+1000P_{\rm win}+S+T+B-\lambda L-D.
 $$
 
-- $S$ covers shape and wind preferences within the same action. Early in the hand, comparable discards can favor retaining a seat or round wind with at least two unseen copies. A double wind carries more weight. This tie-break has a bounded range.
+- $S$ covers shape and value honors within the same action. Early in the hand, comparable discards can favor retaining a dragon, seat wind or round wind with at least two unseen copies. A double wind carries more weight. This tie-break has a bounded range.
+- $T$ gives the net [speed preference](../src/speed_policy.py) after limits and a small deduction for enabling calls. A hand needs live outs and a positive win estimate to earn a bonus. With $p=P_{\rm win}$, the additional win term starts at $1450p/\max(1,s)^2+550\min(p,P_{\rm win2})$. The tenpai term considers readiness within two draws, win probability and whether a current wait allows ron. A riichi bonus requires live ron outs and a gain in win probability or gross value over staying silent.
 - $B$ estimates exhaustive-draw compensation in tenpai with at most 12 tiles left. $D$ is the net riichi expense, equal to $1000(1-P_{\rm win})$ for an immediate declaration and weighted over paths for a future one.
 - $L$ is the expected deal-in loss on this discard. In ordinary conditions $\lambda$ starts at 0.01 for the first eight turns and rises smoothly to 0.55 by turn 14. Qualifying riichi or strong flush signals can raise it to 0.72.
+
+The [call model](../src/call_pressure.py) considers each opponent's exposed sets, frequency and recent actions. A concealed kan is excluded and a pon upgraded to kan counts once. Faster opponents increase the preference for quick hands. A call bonus requires lower shanten and at least the win probability of passing. The model uses unseen tiles to estimate whether a rival could call a discard. Only the next player can chi. This uncalibrated estimate costs at most 18 ranking points and is separate from deal-in loss.
+
+In ordinary play, the speed advantage over the original leader is capped at 120 to 480 ranking points. Extra raw deal-in loss above 150 points or weighted loss above 65 points blocks a switch driven by speed. A strong threat reduces the cap to 70 points and rules out increases in either loss. At future tenpai, CPU and CUDA choose waits using net points plus $600p$. Payouts and their variance stay in point units.
+
+For an immediate riichi, the [ura-dora calculation](../src/ura.py) sets aside the winning tile and enumerates bonus distributions for a hidden indicator per visible indicator, sampling unseen copies without replacement. Each outcome is scored with payment caps. The gross forecast already includes `ura_ev`. The two-draw baseline and simulated future declarations omit this increase.
 
 `utility` includes explicit preferences for winning and hand efficiency, so its value differs from expected net points. `projected_value` estimates average gross receipts conditional on a win. `projected_win` is the model's estimated win probability.
 

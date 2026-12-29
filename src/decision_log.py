@@ -17,8 +17,12 @@ from paths import LIVE
 _BOARD = ('hand', 'rivers', 'melds', 'indicators', 'riichi', 'taken', 'history',
           'seat', 'round', 'kyoku', 'scores', 'left', 'ankans', 'incoming',
           'prompts', 'banned', 'missing', 'honba', 'sticks')
-_OPTION = ('label', 'discard', 'shanten', 'ukeire', 'long_ev', 'utility',
-           'shape_adjustment', 'wind_adjustment', 'risk_weight', 'wind_reason')
+_OPTION = ('label', 'action', 'discard', 'shanten', 'ukeire', 'ron', 'furiten',
+           'projected_win', 'win2', 'ready2', 'ev', 'long_ev', 'ura_ev', 'utility',
+           'attack', 'win_preference', 'draw_bonus', 'deal_loss', 'risk_weight', 'deposit',
+           'shape_adjustment', 'wind_adjustment', 'wind_reason',
+           'tempo_bonus', 'win_bonus', 'tenpai_bonus', 'riichi_bonus', 'call_bonus',
+           'feed_penalty', 'tempo_limit', 'call_pace', 'call_exposure')
 _SEARCH = ('device', 'trials', 'samples', 'depth', 'branches', 'policies',
            'flush_policies', 'free_mib', 'reserve_mib', 'mib', 'ms')
 _TIMING = ('capture_ms', 'read_ms', 'analysis_ms', 'source_analysis_ms',

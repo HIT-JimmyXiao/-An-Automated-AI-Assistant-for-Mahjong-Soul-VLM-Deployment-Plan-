@@ -28,6 +28,7 @@ class Routes(unittest.TestCase):
         self.device.driver.cuCtxSetCurrent.return_value=0
         self.device.run.side_effect=self.run_paths
         self.delta=20.
+        self.flush_win=.3
         self.cost=0.
         self.free=gt.RESERVE+256*gt.MIB
         for p in (patch.multiple(gt,_gpu=self.device,_enabled=True,_failure=''),
@@ -45,7 +46,7 @@ class Routes(unittest.TestCase):
             focus=bool(state[i,52])
             result[i,:,0]=waits(tuple(map(int,roots[i,:34])))[0]+1
             result[i,:,1]=5 if focus else 4
-            pays[i,:,0]=.3 if focus else .2
+            pays[i,:,0]=self.flush_win if focus else .2
             pays[i,:,1]=common+np.resize(self.delta,samples) if focus else common
             pays[i,:,2]=self.cost if focus else 0.
             pays[i,:,3]=1.
@@ -93,6 +94,15 @@ class Routes(unittest.TestCase):
                 self.assertAlmostEqual(t['ev']-t['cost'],2500+(d.mean() if choose else 0))
                 self.assertEqual(c['gpu_hist'][5 if choose else 4],report['trials'])
                 self.assertAlmostEqual(t['prob'],.3 if choose else .2)
+
+    def test_flush_requires_compensation_for_lost_wins(self):
+        self.flush_win=.15
+        for self.delta,route in [(70.,'常规'),(110.,'染手')]:
+            self.simulate()
+            t=self.states[0][1]['terminal']
+            self.assertEqual(t['route'],route)
+            self.assertAlmostEqual(t['paired_win_delta'],-.05)
+            self.assertAlmostEqual(t['paired_win_cost'],90.,places=4)
 
     def test_budget_counts_policies_not_candidates(self):
         self.board.hand+=['9s']
@@ -146,7 +156,7 @@ class HardwareRoutes(unittest.TestCase):
             self.assertEqual(sum(c['gpu_hist']),report['trials'])
             t=c['terminal']
             self.assertEqual(t['route']=='染手',
-                             t['paired_delta']>max(gt.FLUSH_MIN_GAIN,2*t['paired_se']))
+                             t['paired_delta']>max(gt.FLUSH_MIN_GAIN,2*t['paired_se'])+t['paired_win_cost'])
             self.assertLessEqual(t['live'],t['ready'])
 
 
