@@ -98,6 +98,8 @@ _TEXT = {
     '未读到宝牌指示牌': 'Dora indicator not detected',
     '手牌有遮挡，等待动画结束': 'Hand obscured. Waiting for animation.',
     '可见牌河与余牌不符，按可见张估算': 'Wall count conflicts with rivers. Using visible tiles.',
+    '自家牌河按余牌与连续画面校正': 'Own river corrected using the wall count and consecutive frames',
+    '自家牌河': 'Own discard row',
     '杠与指示牌数待核': 'Check kan and indicator counts',
     '识别到多余副露，按实际手牌数过滤': 'Extra melds removed based on hand size',
     '重复赤五待核，按普通五计': 'Duplicate red five counted as a regular five',

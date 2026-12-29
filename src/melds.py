@@ -132,11 +132,62 @@ def _new_round(old,b):
         (sum(map(len,b.rivers))<3 and sum(map(len,old.rivers))>=7 and b.left>=65) or
         (old.indicators and b.indicators and old.indicators[0]!=b.indicators[0] and b.left>60))
 
+def own_river_size(b):
+    """Expected visible self discards during a verified, ordinary discard turn.
+
+    A chi/pon removes one discard and gives a turn without drawing. A kan
+    consumes a replacement draw. Do not count called tiles in the rivers.
+    """
+    if (not getattr(b,'_visual',False) or not getattr(b,'_own_turn',False)
+            or getattr(b,'_prompt',False) or getattr(b,'_raw_buttons',{})
+            or b.incoming>=0 or b.riichi[0] or b.warnings or b.missing
+            or not b.kyoku or b.left<0 or not b.indicators or len(b.hand)%3!=2
+            or len(getattr(b,'_hand_points',()))!=len(b.hand) or b.check()
+            or any(getattr(b,'_loose',()))):
+        return None
+    kans=sum(len(g)==4 for groups in b.melds for g in groups)
+    return 70-b.left-kans-1-sum(map(len,b.rivers[1:]))
+
+
 class Tracker:
-    def __init__(self):self.prev=None
+    def __init__(self):
+        self.prev=None
+        self._short_own=None
+
+    def _own_tail(self,old,b,added):
+        """Keep transient occlusion recovery without perpetuating a phantom tile."""
+        previous,self._short_own=self._short_own,None
+        if not old or added or old.rivers[0]==b.rivers[0]:return False
+        a,r=old.rivers[0],b.rivers[0]
+        expected=own_river_size(b)
+        if expected is None or expected<0:return False
+        # The hand still contains the drawn tile. A brief extra rectangle
+        # during the kan animation cannot be a new discard on this turn.
+        if (len(a)==expected and r[:-1]==a and old.rivers[1:]==b.rivers[1:]
+                and (old.left==b.left or any(e['player']==0 and e['op'] in ('加杠','暗杠')
+                                            for e in b.events))):
+            b.rivers[0]=list(a)
+            b._river_recheck=True
+            return False
+        # Never discard called history, replace a face, or accept an
+        # under-counted river just because one frame is missing a tile.
+        if (len(r)!=expected or a[:-1]!=r or old.left!=b.left
+                or old.hand!=b.hand or old.melds!=b.melds or old.rivers[1:]!=b.rivers[1:]
+                or old.history[0] and old.history[0][-1][1]):
+            return False
+        key=(b.round,b.kyoku,b.honba,b.seat,b.left,tuple(b.hand),tuple(b.indicators),
+             tuple(map(tuple,b.rivers)),tuple(tuple(map(tuple,ms)) for ms in b.melds))
+        if previous==key:
+            return True
+        self._short_own=key
+        b._river_recheck=True
+        return False
+
     def update(self,b):
         old=self.prev
         if old and _new_round(old,b):old=None;self.prev=None
+        if not old:self._short_own=None
+        b._river_recheck=False
         b.history=[[(t,False) for t in r] for r in b.rivers]
         if old:
             if '场风待校对' in b.notes:b.round=old.round
@@ -190,8 +241,13 @@ class Tracker:
                     b.incoming=old.incoming
                 if b.incoming>0:
                     b.notes=[n for n in b.notes if n!='操作提示被遮挡，可在校对中指定来牌']
+            corrected=self._own_tail(old,b,added)
             for i in range(4):
                 a=old.rivers[i];r=b.rivers[i];log=list(old.history[i])
+                if i==0 and corrected:
+                    if log:b.history[i]=log[:-1]
+                    b.notes.append('自家牌河按余牌与连续画面校正')
+                    continue
                 if r[:len(a)]==a:
                     b.history[i]=log+[(t,False) for t in r[len(a):]]
                     continue

@@ -57,6 +57,15 @@ def retry_point(point,attempt,height):
     return point[0]+dx*step,point[1]+dy*step
 
 
+def _shorter_self_river(last,key):
+    """The same discard turn with exactly one stale self-river tail removed."""
+    return bool(last and len(last)==len(key)==11 and last[:7]==key[:7]
+            and not last[9] and not key[9] and last[8]==key[8]
+            and last[7][1:]==key[7][1:] and last[7][0]
+            and last[7][0][:-1]==key[7][0] and last[-1].startswith('切')
+            and key[-1].startswith('切'))
+
+
 def client_id(grab, point=None):
     """Accept only the dedicated Qt host, independent of desktop z-order."""
     hwnd = grab.hwnd
@@ -299,6 +308,9 @@ class Session:
         if current is not None and hand:
             changed=(tuple(current.hand)!=hand or tuple(current.rivers[0])!=rivers
                      or (buttons and not label.startswith('立直') and not getattr(current,'_prompt',False)))
+            if label.startswith('切') and tuple(current.hand)==hand and len(current.rivers[0])<=len(rivers):
+                # Removing an OCR artifact is not evidence of a completed tap.
+                changed=False
         if not hand and screen is not None and screen.shape[:2]==p:
             small=cv2.resize(screen,(160,90),interpolation=cv2.INTER_AREA)
             changed=cv2.absdiff(crop,small).mean()>22
@@ -388,7 +400,7 @@ class Session:
         now=monotonic()
         skipping=label.startswith('跳过')
         same_offer=self.skip_visible and skipping
-        repeat=same_offer or (not skipping and key==self.last)
+        repeat=same_offer or (not skipping and key==self.last) or _shorter_self_river(self.last,key)
         if repeat and restoring and now-self.last_at<min(30.,2.5*(1+self.retries)):
             self.status='等待画面变化 · '+label
             return False
@@ -583,6 +595,10 @@ class Session:
         now=monotonic()
         if not self.bind(grab):return
         if b.kyoku and b.left>=0 and b.indicators:self.last_board_at=now
+        if getattr(b,'_river_recheck',False):
+            self.pair=None
+            self.status='等待复核 · 自家牌河'
+            return
         if not prime:self.receipt(b,img)
         if self.settling(getattr(b,'_prompt',False),now):return
         if not self.lobby.confirmed or now-self.verified_at>40:
@@ -602,6 +618,25 @@ class Session:
         self.unreadable=None
         key=(b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand),b.incoming,tuple(map(tuple,b.rivers)),
              tuple(b.riichi),tuple(sorted(b._buttons)),label)
+        repaired=_shorter_self_river(self.last,key)
+        if repaired:
+            from melds import own_river_size
+            if own_river_size(b)!=len(b.rivers[0]) or model is None:
+                self.pair=None
+                self.status='等待复核 · 自家牌河'
+                return
+        # A first press can raise a tile. Keep that legal target throughout
+        # retries, even when correcting the inventory changes the ranking.
+        if (self.awaiting and self.last and label.startswith('切') and not b._buttons
+                and (repaired or self.last[:-1]==key[:-1])
+                and self.awaiting[0]==self.last[-1] and self.awaiting[0].startswith('切')
+                and label!=self.last[-1]):
+            requested=next((c for c in report['options'] if c['action']=='切牌'
+                            and c['label']==self.last[-1] and c['discard'] in b.hand),None)
+            if requested:
+                slot=max(i for i,t in enumerate(b.hand) if t==requested['discard'])
+                label,point=requested['label'],b._hand_points[slot]
+                key=key[:-1]+(label,)
         old=self.pair
         self.pair=(key,point,now)
         if (prime or not old or key!=old[0] or now-old[2]>2.5
