@@ -4,8 +4,10 @@ No cursor positioning, foreground activation, game memory or network access.
 Every action is gated on the same visible client and a new observation.
 """
 import ctypes as C
+from copy import deepcopy
 from ctypes import wintypes as W
 from time import monotonic
+from typing import NamedTuple
 import threading
 
 import cv2
@@ -21,6 +23,17 @@ WINS=('自摸','荣和')
 RECOVERY_ACTIONS=(recovery.RECONNECT,recovery.RETURN,idle_notice.IDLE)
 
 
+class RiichiAttempt(NamedTuple):
+    # Snapshot the original full hand. Only the legal subset is bright in
+    # the picker, so an ordinary board read cannot reconstruct the intent.
+    board: object
+    discard: str
+    key: tuple
+    report: dict
+    seen: float
+    ended: bool = False
+
+
 def _notice(img,lobby):
     return recovery.detect(img,lobby) or idle_notice.detect(img,lobby)
 
@@ -29,6 +42,8 @@ def retry_delay(label,n):
     """Time after the last accepted local input, in seconds."""
     if label.startswith(('切','立直切')):
         return (.35,.70,1.,1.25)[min(n,3)]
+    if label.startswith('立直'):
+        return (.55,.80,1.05,1.25)[min(n,3)]
     if label in WINS:return .65 if n==0 else 1.
     return 1.05 if n==0 else 1.85
 
@@ -283,7 +298,7 @@ class Session:
         changed=False
         if current is not None and hand:
             changed=(tuple(current.hand)!=hand or tuple(current.rivers[0])!=rivers
-                     or (buttons and not getattr(current,'_prompt',False)))
+                     or (buttons and not label.startswith('立直') and not getattr(current,'_prompt',False)))
         if not hand and screen is not None and screen.shape[:2]==p:
             small=cv2.resize(screen,(160,90),interpolation=cv2.INTER_AREA)
             changed=cv2.absdiff(crop,small).mean()>22
@@ -362,7 +377,7 @@ class Session:
             self.geometry=geometry
         return True
 
-    def send(self,grab,img,point,label,key,model=None,*,menu_epoch=None):
+    def send(self,grab,img,point,label,key,model=None,*,menu_epoch=None,riichi=None):
         if not point or self.stopped.is_set():return False
         menu=key[0]=='菜单'
         restoring=key[0]=='恢复'
@@ -429,7 +444,10 @@ class Session:
             # The skip slot is unchanged when a chi/pon offer changes to
             # a win. Recheck the whole banner row, not only the tap pixel.
             from table_targets import prompt_fallback
-            fresh,dest=prompt_fallback(current)
+            if skipping and key[0]!='提示' and len(key)>9 and '立直' in key[9]:
+                fresh,dest=prompt_fallback(current,allow_riichi_pass=True)
+            else:
+                fresh,dest=prompt_fallback(current)
             if label in WINS:
                 if fresh not in WINS or not dest or max(abs(x-y) for x,y in zip(point,dest))>12:
                     self.status='和牌提示已变化，重新识别'
@@ -437,7 +455,22 @@ class Session:
             elif fresh in WINS:
                 self.status='检测到和牌，停止上一步操作'
                 return False
-            elif repeat and skipping and (fresh!='跳过' or not dest
+            elif key[0]=='立直选牌':
+                from table_targets import riichi_probe
+                pending=self.pending
+                if not pending or key[1]!=pending.key or model is None:return False
+                stage,slot=riichi_probe(current,pending.board,pending.discard,model)
+                if (stage!='立直选牌' or not slot or monotonic()-now>1.
+                        or max(abs(x-y) for x,y in zip(point,slot))>12):
+                    self.status='目标移动，重新识别'
+                    return False
+            elif label.startswith('立直'):
+                from table_targets import verify_riichi_button
+                if not verify_riichi_button(current,key,point,model) or monotonic()-now>1.:
+                    self.pair=None
+                    self.status='手牌或轮次变化，取消重试'
+                    return False
+            elif (repeat or key[0]=='提示') and skipping and (fresh!='跳过' or not dest
                     or max(abs(x-y) for x,y in zip(point,dest))>12):
                 self.status='跳过提示已变化，重新识别'
                 return False
@@ -454,7 +487,15 @@ class Session:
                     self.status='目标移动，重新识别'
                     return False
         attempt=self.retries+1 if repeat else 0
-        if label.startswith(('切','立直切')) or label in WINS or skipping:
+        if key[0]=='立直选牌' and attempt%4 in (1,2):
+            # Hover can lift a face by 60/1369 of the canvas. Aim inside the
+            # overlap with its resting position, strictly in the same slot.
+            for tile,(x,y) in zip(pending.board.hand,pending.board._hand_points):
+                if (tile==pending.discard and abs(point[0]-x)<img.shape[0]*.022
+                        and 0<y-point[1]<img.shape[0]*.055):
+                    point=(point[0],min(y,point[1]+round(img.shape[0]*.034)))
+                    break
+        if label.startswith(('切','立直')) or label in WINS or skipping:
             point=retry_point(point,attempt,img.shape[0])
         x,y=point
         radius=max(12,img.shape[0]//32)
@@ -475,6 +516,10 @@ class Session:
                 sent=ready and send_local(grab.hwnd,client_point(),rect[2:])
         else:
             sent=ready and not self.stopped.is_set() and send_local(grab.hwnd,client_point(),rect[2:])
+            # A local timeout can still deliver the click. Inspect the next
+            # frame before deciding which of the two steps needs repeating.
+            if riichi and ready and not self.stopped.is_set():
+                self.pending=riichi._replace(seen=monotonic())
         if not sent:
             self.status='窗口消息未送达'
             return False
@@ -492,25 +537,43 @@ class Session:
         self.status=('已发送 · ' if not attempt else f'重新确认后第 {attempt} 次重试 · ')+label
         if key[0] in ('菜单','提示'):
             self.awaiting=(label,self.last_at,(),(),(),cv2.resize(img,(160,90),interpolation=cv2.INTER_AREA),img.shape[:2])
-        elif key[0]!='立直选牌' and not restoring:
+        elif key[0]=='立直选牌':
+            original=key[1]
+            self.awaiting=(label,self.last_at,original[5],original[7][0],(),None,None)
+        elif not restoring:
             self.awaiting=(label,self.last_at,key[5],key[7][0],key[9],None,None)
         return True
 
     def followup(self,grab,img,model):
-        """Never click the pre-declaration discard coordinate blindly."""
+        """Retry only the step still visible and independently recheck on send."""
         if not self.pending:return False
-        before,discard,deadline=self.pending
-        if monotonic()>deadline:
+        if not self.lobby.confirmed or not self.bind(grab) or not self.pending:
             self.pending=None
+            return False
+        from table_targets import riichi_probe
+        intent=self.pending
+        stage,point=riichi_probe(img,intent.board,intent.discard,model)
+        now=monotonic()
+        if stage not in ('立直','立直选牌'):
+            # Ignore a single faded turn marker or occluded frame. Never
+            # interpret a missing highlight as proof of a successful cut.
+            if not (stage=='结束' and intent.ended) and now-intent.seen<1.8:
+                self.pending=intent._replace(ended=stage=='结束')
+                self.status='等待立直可切牌亮起'
+                return True
+            self.pending=None
+            self.pair=None
             self.status='立直选牌未确认，重新读桌'
             return False
-        from table_targets import riichi_point
-        point=riichi_point(img,before,discard,model)
-        self.status='等待立直可切牌亮起'
-        if point:
-            self.send(grab,img,point,'立直切'+title(discard),('立直选牌',before.signature()))
-        if self.last and self.last[0]=='立直选牌' and not point and monotonic()-self.last_at>.34:
-            self.pending=None
+        self.pending=intent._replace(seen=now,ended=False)
+        self.last_board_at=now
+        if not point:
+            self.status='等待立直可切牌亮起'
+            return True
+        key=intent.key if stage=='立直' else ('立直选牌',intent.key)
+        label=intent.key[-1] if stage=='立直' else '立直切'+title(intent.discard)
+        if self.send(grab,img,point,label,key,model) and self.log:
+            self.log.sent(intent.board,intent.report,label,self.last_point,self.retries)
         return True
 
     def table(self,grab,img,b,report,model=None,*,prime=False):
@@ -545,9 +608,9 @@ class Session:
                 or max(abs(x-y) for x,y in zip(old[1],point))>12):
             self.status='复核 · '+label
             return
-        if self.send(grab,img,point,label,key,model):
+        intent=RiichiAttempt(deepcopy(b),discard,key,report,now) if discard else None
+        if self.send(grab,img,point,label,key,model,riichi=intent):
             if self.log:self.log.sent(b,report,label,self.last_point,self.retries)
-            if discard:self.pending=(b,discard,monotonic()+4.5)
 
     def menu(self,grab,img):
         with self._menu_gate:

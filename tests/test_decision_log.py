@@ -106,6 +106,24 @@ class LogTests(unittest.TestCase):
         self.assertIsNone(self.log.observed('切1万', self.b))
         self.assertEqual(len(self.rows()), 2)
 
+    def test_riichi_retries_and_visible_declaration_are_distinct(self):
+        self.send('立直 → 切1万')
+        self.send('立直切1万')
+        last = self.log.sent(self.b, self.report, '立直切1万', (101, 46), 1)
+        after = self.updated()
+        after.riichi[0] = True
+        self.assertEqual(self.log.observed('立直切1万', after), last)
+        first, cut, retry, seen = self.rows()
+        self.assertEqual([first['attempt'], cut['attempt'], retry['attempt']], [0, 0, 1])
+        self.assertTrue(seen['matches'])
+        self.assertTrue(seen['riichi_visible'])
+        self.send('立直切1万')
+        self.log.observed('立直切1万', self.updated())
+        self.assertIs(self.rows()[-1]['riichi_visible'], False)
+        self.send('立直切1万')
+        self.log.observed('立直切1万', None)
+        self.assertIsNone(self.rows()[-1]['riichi_visible'])
+
     def test_actual_action_may_differ_from_best_and_from_target(self):
         ident = self.send('切2万')
         self.assertEqual(self.log.observed('切2万', self.updated('3m')), ident)

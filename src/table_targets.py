@@ -159,7 +159,7 @@ def verify_kan_prompt(before, current, offered, label, point):
     return near(point, new[action]) and all(near(old[k], new[k]) for k in old)
 
 
-def prompt_fallback(src):
+def prompt_fallback(src, *, allow_riichi_pass=False):
     """Resolve only an unambiguous win/skip pair on a confirmed table frame.
 
     No hand detection is needed. The caller is still responsible for checking
@@ -171,6 +171,10 @@ def prompt_fallback(src):
     # Prefer a visible winning action over passing, even if the hand classifier
     # missed an occluded tile. Unknown colors cannot trigger any action.
     name = '自摸' if '自摸' in raw else '荣和' if '荣和' in raw else '跳过'
+    # A transiently unreadable hand must not turn a riichi offer into Pass.
+    # The ranked decision path can still choose to play damaten explicitly.
+    if name == '跳过' and '立直' in raw and not allow_riichi_pass:
+        return '', None
     dest = raw[name]
     return (name, dest) if dest else ('', None)
 
@@ -266,31 +270,70 @@ def verify_discard(src,key,point,model):
     return len(slots)==1 and '切'+title(slots[0])==key[-1]
 
 
-def riichi_point(src, before, discard, model):
-    """Confirm the highlighted discard after pressing Riichi.
+def verify_riichi_button(src, key, point, model):
+    """Only repeat the declaration on a fresh, matching legal offer."""
+    from vision import WaitForTable, normalized
+    try:
+        if model is None:
+            # Banner-only callers already supplied two legal board reads.
+            a, _ = normalized(src)
+            if not own_turn(a):
+                return False
+            offered = _prompt_points(src)
+        else:
+            b = model.read(src, web=True)
+            if (not b._own_turn or b.riichi[0] or b.warnings or b.missing or b.check()
+                    or (b.round, b.kyoku, b.seat, b.honba, b.left, tuple(b.hand)) != key[:6]
+                    or len(b.rivers[0]) > len(key[7][0])):
+                return False
+            offered = b._buttons
+    except WaitForTable:
+        return False
+    dest = offered.get('立直')
+    return bool(dest and '跳过' in offered and set(offered) == set(key[9])
+                and max(abs(x-y) for x,y in zip(point, dest)) <= 12)
+
+
+def riichi_probe(src, before, discard, model):
+    """Distinguish a missed declaration, an active picker and a changed turn.
 
     The game dims every tile that cannot be discarded. The ordinary hand
     detector consequently sees only the bright subset. Require the back arrow,
     unchanged round, turn marker and a fresh tile classification at the same
     physical hand slot, including the red/ordinary five distinction.
     """
-    from vision import normalized, read_center, regions
+    from vision import normalized, read_center, regions, WaitForTable
     points = getattr(before, '_hand_points', ())
     if (discard not in before.hand or len(points) != len(before.hand)
             or getattr(before, '_client_size', None) != (src.shape[1], src.shape[0])
             or '立直' not in getattr(before, '_buttons', {})):
-        return None
-    a, edge = normalized(src)
+        return '结束', None
+    try:
+        a, edge = normalized(src)
+    except WaitForTable:
+        return '等待', None
     now = Board()
     read_center(a, now)
-    if now.warnings or not own_turn(a) or (now.seat, now.round, now.kyoku, now.left) != (
-            before.seat, before.round, before.kyoku, before.left):
-        return None
     B, G, R = cv2.split(a[1013:1133, 1825:1956].astype(np.int16))
     dark = (B < 82) & (G < 50) & (R < 45) & (B > R+16)
     golden = (R > 170) & (G > 116) & (R > B+70) & (G > B+24)
-    if dark.mean() < .24 or golden.mean() < .18 or _skip(a, 1715):
-        return None
+    arrow = dark.mean() >= .24 and golden.mean() >= .18
+    if now.warnings or now.left < 0 or not now.kyoku:
+        return ('立直选牌' if arrow else '等待'), None
+    if now.riichi[0] or (now.seat, now.round, now.kyoku, now.left) != (
+            before.seat, before.round, before.kyoku, before.left):
+        return '结束', None
+    if not own_turn(a):
+        # A countdown pulse can hide the turn bar while the back arrow is
+        # still present. Preserve intent here, but never authorize a click.
+        return ('立直选牌' if arrow else '结束'), None
+    raw = buttons(a, True)
+    if raw:
+        if '立直' in raw and '跳过' in raw and not {'自摸', '荣和'} & raw.keys():
+            return '立直', _map(src, edge, *raw['立直'])
+        return '等待', None
+    if not arrow:
+        return '等待', None
     for area, _, (x, y, w, h), _, _ in regions(a, edge):
         if area != 'hand':
             continue
@@ -302,5 +345,13 @@ def riichi_point(src, before, discard, model):
             continue
         name, probability = model.predict([a[y:y+h, x:x+w]])[0]
         if name == discard and probability >= .78:
-            return point
-    return None
+            return '立直选牌', point
+    # A visible back arrow is evidence that we are still in the picker even
+    # if animation has temporarily hidden the desired tile.
+    return '立直选牌', None
+
+
+def riichi_point(src, before, discard, model):
+    """Return only a positively recognized discard, never the offer button."""
+    stage, point = riichi_probe(src, before, discard, model)
+    return point if stage == '立直选牌' else None

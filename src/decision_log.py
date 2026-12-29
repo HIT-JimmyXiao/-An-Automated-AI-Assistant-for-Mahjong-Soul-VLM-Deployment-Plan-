@@ -185,8 +185,12 @@ class DecisionLog:
             status = '未核对' if match is None else '一致' if match else '不一致'
             timestamp=_now()
             if match is True:self.last_verified=timestamp
-            self._append(dict(event='observed', id=ident, time=timestamp, label=label,
-                              target=target, discard=discard, matches=match, status=status))
+            row = dict(event='observed', id=ident, time=timestamp, label=label,
+                       target=target, discard=discard, matches=match, status=status)
+            if label.startswith('立直'):
+                # A matching tile alone cannot prove the declaration took.
+                row['riichi_visible'] = bool(current.riichi[0]) if discard else None
+            self._append(row)
             return ident
         except Exception:
             return None
