@@ -83,6 +83,49 @@ class ReopenTests(unittest.TestCase):
         self._launch.assert_called_once()
         self.assertEqual(self.user.SetForegroundWindow.call_args.args[0].value, 111)
 
+    def test_minimized_always_offers_restore(self):
+        self.user.IsIconic.return_value=True
+        self.assertTrue(link.parked())
+        self.assertFalse(link.recall_active(self.ident))
+        self._message.assert_not_called()
+
+    def test_selected_legacy_table_comes_back_without_stealing_focus(self):
+        self.user.MonitorFromRect.side_effect=[0,1]
+        self.user.GetForegroundWindow.return_value=77
+        self.assertFalse(link.recall_active(self.ident))
+        self.user.GetForegroundWindow.return_value=self.ident[0]
+        self.assertFalse(link.recall_active((101,55,2.)))
+        self._message.assert_not_called()
+        self.assertTrue(link.recall_active(self.ident))
+        self.assertEqual(self._message.call_args.args[1:3],(link.PLACE,0))
+        self.user.SetForegroundWindow.assert_not_called()
+        self._launch.assert_not_called()
+
+    def test_ack_without_movement_needs_native_repair_and_new_read(self):
+        self.user.MonitorFromRect.side_effect=[0,0,1]
+        with patch.object(link,'_move_into_view',return_value=True) as move:
+            self.assertTrue(link.open_table())
+        move.assert_called_once()
+        self.assertEqual(move.call_args.args[0].value,self.ident[0])
+        self.assertEqual(self._message.call_count,3)
+        self._launch.assert_not_called()
+
+    def test_repair_never_moves_a_replacement_window(self):
+        self.user.MonitorFromRect.return_value=0
+        self.table_id.side_effect=[self.ident,self.ident,(101,77,2.)]
+        with patch.object(link,'_move_into_view') as move:
+            with self.assertRaises(RuntimeError):link.open_table(timeout=.2)
+        move.assert_not_called()
+        self.user.SetWindowPos.assert_not_called()
+
+    def test_manual_show_can_raise_table_when_focus_is_denied(self):
+        self.user.SetForegroundWindow.return_value=0
+        self.assertTrue(link.open_table())
+        args=self.user.SetWindowPos.call_args.args
+        self.assertEqual((args[0].value,args[1]),(self.ident[0],None))
+        self.assertTrue(args[-1]&0x10)  # SWP_NOACTIVATE
+        self._launch.assert_not_called()
+
     def test_duplicate_launch_retries_only_after_old_host_exits(self):
         self.table_id.side_effect = [None, None, None, self.ident, self.ident]
         self._launch.return_value.poll.return_value = link.DUPLICATE
@@ -212,6 +255,16 @@ def fixture(name):
         assert place(True) == link.ACK and not t.isMinimized()
         assert t.home is not None
         assert place(False) == link.ACK and t.home is None
+        # A parked table still renders. Taskbar and Alt+Tab can select it
+        # without any change of show state or geometry from Windows.
+        for msg,wp in ((6,1),(6,2),(0x112,0xf120)):
+            assert place(True)==link.ACK
+            link._message(hwnd,6,0,0,500)  # WA_INACTIVE
+            app.processEvents()
+            assert t.home is not None
+            link._message(hwnd,msg,wp,0,500)
+            app.processEvents()
+            assert t.home is None and not t.isMinimized()
         QTimer.singleShot(200, t.close)
         QTimer.singleShot(5000, lambda: app.exit(9))
         assert app.exec_() == 0 and t.closing

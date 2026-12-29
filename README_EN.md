@@ -79,7 +79,7 @@ The model installer fetches a [pinned ONNX revision](https://huggingface.co/xzhe
 | --- | --- |
 | Analyze a hand | Select **Edit** and enter compact notation such as `123m456p789s11z23s`. Put the draw last. **Options** compares candidates. |
 | Play manually | Leave autoplay off. The reader prefers the dedicated table and can also read a visible Windows or Steam game window. |
-| Open the dedicated table | Select **Open table** and sign in on first use. **Background** keeps the table rendering offscreen. **Show table** restores it. |
+| Open the dedicated table | Select **Open table** and sign in on first use. **Background** keeps the table rendering offscreen. Restore the same window from the taskbar, select it with **Alt+Tab**, or click **Show table** in the desk. |
 | Finish a full match | While autoplay is active, choose **Stop after match**. Play continues through draws, dealer repeats and extensions. Verified final results stop the session. Click again to cancel. |
 | Recover from a stall | During autoplay, a separate monitor restarts the desk and dedicated table after 30 minutes without a verified discard or progress during riichi. It resumes the same room and East or South match type. Click retries and dialogs do not reset the timer. Stopping, pressing **F8**, choosing **Stop after match**, or closing the desk normally cancels recovery. Canceling a scheduled stop starts a fresh timer. Sign in manually if your session expires. |
 | Take over immediately | Press **F8** to stop future actions. This cannot retract a click or matchmaking request already sent. |

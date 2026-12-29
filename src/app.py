@@ -234,7 +234,7 @@ class Window(QWidget):
         self.opener.finished.connect(self.host_ready)
         self.opener.start()
     def host_ready(self):
-        from table_link import table_id,host_alive
+        from table_link import table_id,host_alive,parked
         error=self.opener.error
         resume,opened=self.opener.resume,self.opener.opened
         self.opener.deleteLater();self.opener=None
@@ -256,17 +256,20 @@ class Window(QWidget):
             self.notice(error)
             return
         self.host_btn.setToolTip('打开或找回独立牌桌')
-        self.bg_btn.setText('转到后台')
+        self.bg_btn.setText('显示牌桌' if parked() else '转到后台')
         if self.start_when_ready:
             self.begin_auto(ident)
         elif not self.auto:
             self.notice(self.stop_reason or '独立牌桌已打开 · 自动已关闭')
     def background(self):
         from table_link import park,parked,table_id
-        if not table_id():
+        ident=table_id()
+        if not ident:
             self.notice('请先打开独立牌桌');return
-        if parked():self.open_host();return
-        if not park(True):self.notice('牌桌未响应，请点「打开独立牌桌」重试')
+        # A restore request must never race the next status tick into hiding
+        # the very window the user is trying to bring back.
+        if self.bg_btn.text()==ui('显示牌桌') or parked():self.open_host();return
+        if not park(True,expected=ident):self.notice('牌桌未响应，请点「打开独立牌桌」重试')
         else:self.bg_btn.setText('显示牌桌')
     def apply_wind(self,index):
         self.reader.wind=index-1
@@ -565,7 +568,7 @@ class Window(QWidget):
         self.line.setStyleSheet('color:#eac18a;font-size:12px;' if r.get('notes') else 'color:#81cfb6;font-size:12px;')
         self.display_line(device,note,' · '.join(map(translate,r['notes'])) if r.get('notes') else note)
     def check_age(self):
-        from table_link import parked,keep_rendering,table_id,host_alive
+        from table_link import parked,keep_rendering,table_id,host_alive,recall_active
         if self.auto and not self.auto.stopped.is_set() and not self.closing:
             target=self.auto.target
             if target and table_id()!=target:
@@ -580,6 +583,8 @@ class Window(QWidget):
                 self.host_missing_since=None
                 if self.opener is None:keep_rendering(target)
         background=parked()
+        if background and self.opener is None and recall_active(self.auto.target if self.auto else None):
+            background=False
         if self.guard and self.guard.token and self.auto and self.host_missing_since is None:
             self.guard.background=background
         self.bg_btn.setText('显示牌桌' if background else '转到后台')

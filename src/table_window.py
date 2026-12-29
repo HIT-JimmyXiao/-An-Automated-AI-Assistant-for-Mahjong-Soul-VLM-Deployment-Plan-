@@ -14,7 +14,8 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineProfile, QWebEngineView
 
-from table_link import TITLE,TITLE_EN,TAP,ACK,PLACE,CLOSING,MUTEX,DUPLICATE
+from table_link import (TITLE,TITLE_EN,TAP,ACK,PLACE,CLOSING,MUTEX,DUPLICATE,
+                        _reachable,_move_into_view)
 URL='https://game.maj-soul.com/1/'
 
 class Page(QWebEnginePage):
@@ -28,6 +29,10 @@ class Table(QWebEngineView):
         super().__init__()
         self.closing=False
         self.home=None
+        self._placing=False
+        self._recall=QTimer(self)
+        self._recall.setSingleShot(True)
+        self._recall.timeout.connect(self._restore_selected)
         title=TITLE_EN if language=='en' else TITLE
         self.setWindowTitle(title)
         self.setPage(Page(profile,self))
@@ -50,6 +55,11 @@ class Table(QWebEngineView):
         if u.IsIconic(h):u.ShowWindow(h,4)  # SW_SHOWNOACTIVATE
         elif not u.IsWindowVisible(h):u.ShowWindow(h,8)  # SW_SHOWNA
 
+    def _restore_selected(self):
+        # Windows can activate the still-rendering HWND without moving it.
+        if not self.closing and self.home is not None and not self._placing:
+            self.place(False)
+
     def place(self,background):
         """Keep Qt's visibility and window state in sync with Windows."""
         if self.closing:return CLOSING
@@ -60,6 +70,8 @@ class Table(QWebEngineView):
             return any(s.availableGeometry().contains(rect.x()+64,rect.y()+8) for s in screens)
         nofocus=Qt.WA_ShowWithoutActivating
         prev=self.testAttribute(nofocus)
+        self._recall.stop()
+        self._placing=True
         self.setAttribute(nofocus,True)
         try:
             if background:
@@ -87,7 +99,6 @@ class Table(QWebEngineView):
                 return ACK if u.SetWindowPos(h,None,x,r.top,outer_w,outer_h,0x14) else CLOSING
             if self.home is not None or not reachable(self.geometry()):
                 rect,maximized=self.home or (self.normalGeometry(),True)
-                self.home=None
                 self.showNormal()
                 if not rect.isValid() or not reachable(rect):
                     rect=left.availableGeometry().adjusted(48,60,-48,-40)
@@ -100,9 +111,15 @@ class Table(QWebEngineView):
             elif not self.isVisible():
                 self.show()
             self._ensure_native_visible()
+            if not self.testAttribute(Qt.WA_DontShowOnScreen):
+                h=W.HWND(int(self.winId()))
+                if not _reachable(h):
+                    if not _move_into_view(h) or not _reachable(h):return 0
+            self.home=None
             return ACK
         finally:
             self.setAttribute(nofocus,prev)
+            self._placing=False
 
     def accepts(self):
         url=self.url()
@@ -135,6 +152,12 @@ class Table(QWebEngineView):
 
     def nativeEvent(self,eventType,message):
         msg=W.MSG.from_address(int(message))
+        # WA_ACTIVE / WA_CLICKACTIVE (taskbar or Alt+Tab) and SC_RESTORE.
+        # Defer geometry changes until Qt has handled the native transition.
+        if ((msg.message==0x0006 and (msg.wParam & 0xffff) in (1,2))
+                or (msg.message==0x0112 and (msg.wParam & 0xfff0)==0xf120)):
+            if getattr(self,'home',None) is not None and not self._placing and not self.closing:
+                self._recall.start(0)
         if msg.message==PLACE:
             return True,self.place(bool(msg.wParam))
         if msg.message==TAP:

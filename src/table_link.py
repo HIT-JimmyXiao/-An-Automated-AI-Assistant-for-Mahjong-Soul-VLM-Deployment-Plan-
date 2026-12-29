@@ -97,9 +97,35 @@ def _reachable(h):
     if not u.IsWindowVisible(h) or u.IsIconic(h) or not u.GetWindowRect(h,C.byref(r)):
         return False
     if r.right-r.left<100 or r.bottom-r.top<60:return False
-    title=W.RECT(r.left+40,r.top+10,r.right-40,r.top+32)
+    # A tiny sliver of border on a neighbouring monitor is not a usable
+    # window. Require the middle of the title bar to be on a real screen.
+    x=(r.left+r.right)//2
+    title=W.RECT(x-2,r.top+10,x+2,r.top+32)
     u.MonitorFromRect.restype=W.HANDLE
     return bool(u.MonitorFromRect(C.byref(title),0))
+
+
+def _move_into_view(h):
+    """Recover a misplaced window using physical coordinates, even on staggered displays."""
+    class Info(C.Structure):
+        _fields_=[('size',W.DWORD),('screen',W.RECT),('work',W.RECT),('flags',W.DWORD)]
+    u=C.windll.user32
+    areas=[]
+    @C.WINFUNCTYPE(W.BOOL,W.HANDLE,W.HDC,C.POINTER(W.RECT),W.LPARAM)
+    def collect(m,dc,bounds,data):
+        info=Info()
+        info.size=C.sizeof(info)
+        if u.GetMonitorInfoW(m,C.byref(info)):
+            r=info.work
+            if r.right>r.left and r.bottom>r.top:
+                areas.append((r.left,r.top,r.right-r.left,r.bottom-r.top))
+        return True
+    if not u.EnumDisplayMonitors(None,None,collect,0) or not areas:return False
+    x,y,w,height=min(areas)
+    # Restore without focus and avoid blocking on a second GUI thread.
+    if u.IsIconic(h) or u.IsZoomed(h) or not u.IsWindowVisible(h):
+        u.ShowWindowAsync(h,4)
+    return bool(u.SetWindowPos(h,None,x+8,y+8,w-16,height-16,0x4054))
 
 
 def _place(ident,background):
@@ -120,10 +146,9 @@ def _place(ident,background):
     if not background and _reachable(h):return ACK
     r=W.RECT()
     if not u.GetWindowRect(h,C.byref(r)):return None
-    left=u.GetSystemMetrics(76)
-    x,y=(left-(r.right-r.left)-48,r.top) if background else (left+18,24)
-    if not u.SetWindowPos(h,None,x,y,0,0,0x4015):return None
-    if not background:u.ShowWindowAsync(h,3)
+    if not background:return ACK if _move_into_view(h) else None
+    x=u.GetSystemMetrics(76)-(r.right-r.left)-48
+    if not u.SetWindowPos(h,None,x,r.top,0,0,0x4015):return None
     return ACK
 
 
@@ -184,14 +209,27 @@ def open_table(timeout=8.,*,resume=False,background=False):
         if resume:return _resume_table(deadline,background)
         child=None
         launches=0
+        missed=None
         while monotonic()<deadline:
             ident=table_id()
             if ident:
                 h=W.HWND(ident[0])
-                if _place(ident,False)==ACK and _reachable(h) and table_id()==ident:
-                    C.windll.user32.SetForegroundWindow(h)  # Once per explicit open.
-                    return True
+                if _place(ident,False)==ACK:
+                    if _reachable(h):
+                        if table_id()!=ident:continue
+                        u=C.windll.user32
+                        # An explicit open should also uncover an obscured table.
+                        if not u.SetForegroundWindow(h) and table_id()==ident:
+                            u.SetWindowPos(h,None,0,0,0,0,0x4053)  # HWND_TOP, no activation
+                        return True
+                    # Older Qt hosts can acknowledge placement without moving
+                    # the native window. Allow one event turn before repairing.
+                    if missed==ident and table_id()==ident:
+                        _move_into_view(h)
+                    missed=ident
+                else:missed=None
             else:
+                missed=None
                 if child is not None:
                     code=child.poll()
                     if code is not None:
@@ -213,7 +251,20 @@ def parked():
     ident=table_id()
     if not ident:return False
     h=W.HWND(ident[0])
-    return not C.windll.user32.IsIconic(h) and not _reachable(h)
+    return not _reachable(h)
+
+
+def recall_active(target=None):
+    """Also handle taskbar activation of a host started before this upgrade."""
+    u=C.windll.user32
+    u.GetForegroundWindow.restype=W.HWND
+    hwnd=u.GetForegroundWindow()
+    if not hwnd or (target and hwnd!=target[0]):return False
+    ident=table_id()
+    if not ident or hwnd!=ident[0] or (target and target!=ident):return False
+    h=W.HWND(hwnd)
+    if u.IsIconic(h) or _reachable(h):return False
+    return park(False,expected=ident) and _reachable(h)
 
 
 def keep_rendering(target):

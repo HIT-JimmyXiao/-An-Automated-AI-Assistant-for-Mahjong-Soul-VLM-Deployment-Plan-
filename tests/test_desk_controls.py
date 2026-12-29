@@ -25,7 +25,9 @@ class DeskControls(unittest.TestCase):
                 ('identity',patch('table_link.table_id',return_value=self.host)),
                 ('alive',patch('table_link.host_alive',return_value=False)),
                 ('launch',patch('table_link.open_table',return_value=True)),
+                ('park',patch('table_link.park',return_value=True)),
                 ('parked',patch('table_link.parked',return_value=False)),
+                ('recall',patch('table_link.recall_active',return_value=False)),
                 ('render',patch('table_link.keep_rendering')),
                 ('f8',patch.object(C.windll.user32,'GetAsyncKeyState',return_value=0)),
                 ('reader_start',patch.object(app.Reader,'start')),
@@ -54,6 +56,9 @@ class DeskControls(unittest.TestCase):
 
     def install_guard(self):
         import stall_guard as sg
+        process=patch.object(sg.psutil,'Process')
+        process.start().return_value.create_time.return_value=1.
+        self.addCleanup(process.stop)
         worker=patch('stall_guard.launch')
         launch=worker.start()
         self.addCleanup(worker.stop)
@@ -148,10 +153,103 @@ class DeskControls(unittest.TestCase):
         self.parked.return_value=True
         self.complete_open()
         self.launch.assert_called_once_with(resume=True,background=True)
+        # The button must be correct before the next periodic check_age.
+        self.assertEqual(self.w.bg_btn.text(),'显示牌桌')
         self.assertEqual(self.w.auto.target,self.host)
         self.assertTrue(g.background and g.token)
         self.w.pause()
         self.assertIsNone(g.token)
+
+    def test_show_button_wins_over_stale_parked_state(self):
+        w=self.w
+        for language,label in [('zh','显示牌桌'),('en','Show table')]:
+            with self.subTest(language=language),patch('i18n._language',language):
+                self.launch.reset_mock()
+                self.park.reset_mock()
+                self.parked.return_value=True
+                w.check_age()
+                self.assertEqual(w.bg_btn.text(),label)
+                # The monitor probe changes between displaying the button
+                # and clicking it. An explicit Show must never park again.
+                self.parked.return_value=False
+                w.bg_btn.click()
+                self.park.assert_not_called()
+                self.assertIsNotNone(w.opener)
+                self.complete_open()
+                self.launch.assert_called_once_with()
+                self.assertEqual(w.bg_btn.text(),app.ui('转到后台'))
+                self.assertIsNone(w.auto)
+
+    def test_unreachable_table_is_restored_even_with_background_label(self):
+        w=self.w
+        self.assertEqual(w.bg_btn.text(),'转到后台')
+        # A native hide or minimize just occurred, before the panel timer ran.
+        self.parked.return_value=True
+        w.bg_btn.click()
+        self.park.assert_not_called()
+        self.assertIsNotNone(w.opener)
+        self.parked.return_value=False
+        self.complete_open()
+        self.launch.assert_called_once_with()
+        self.assertEqual(w.bg_btn.text(),'转到后台')
+        self.assertIsNone(w.auto)
+
+    def test_taskbar_recall_updates_button_and_guard_without_restarting(self):
+        guard=self.install_guard()
+        w=self.w
+        self.parked.return_value=True
+        w.auto_btn.click()
+        session,task,token=w.auto,w.reader.task,guard.token
+        w.check_age()
+        self.assertTrue(guard.background)
+        self.assertEqual(w.bg_btn.text(),'显示牌桌')
+        self.recall.reset_mock()
+        self.recall.return_value=True
+        w.check_age()
+        self.recall.assert_called_once_with(self.host)
+        self.assertEqual(w.bg_btn.text(),'转到后台')
+        self.assertFalse(guard.background)
+        self.assertEqual(guard.token,token)
+        self.assertIs(w.auto,session)
+        self.assertIs(w.reader.task,task)
+        self.launch.assert_not_called()
+        self.park.assert_not_called()
+
+    def test_visible_table_can_park_and_return_without_changing_session(self):
+        w=self.w
+        w.auto_btn.click()
+        w.finish_btn.click()
+        session,task=w.auto,w.reader.task
+        self.assertTrue(session.finish_after.is_set())
+        def move(flag=True,expected=None):
+            self.parked.return_value=flag
+            return True
+        self.park.side_effect=move
+        w.bg_btn.click()
+        self.park.assert_called_once_with(True,expected=self.host)
+        self.assertTrue(self.parked.return_value)
+        self.launch.assert_not_called()
+        self.assertEqual(w.bg_btn.text(),'显示牌桌')
+        self.assertIs(w.auto,session)
+        self.assertIs(w.reader.task,task)
+        self.assertTrue(session.finish_after.is_set())
+        w.bg_btn.click()
+        self.assertIsNotNone(w.opener)
+        self.assertFalse(w.bg_btn.isEnabled())
+        w.check_age()
+        self.render.assert_not_called()
+        self.recall.assert_not_called()
+        self.parked.return_value=False
+        self.complete_open()
+        self.launch.assert_called_once_with()
+        self.park.assert_called_once()
+        self.assertTrue(w.bg_btn.isEnabled())
+        self.assertEqual(w.bg_btn.text(),'转到后台')
+        self.assertIs(w.auto,session)
+        self.assertIs(w.reader.task,task)
+        self.assertFalse(session.stopped.is_set())
+        self.assertTrue(session.finish_after.is_set() and w.finish_btn.isChecked())
+        self.assertTrue(self.latest()['finish_after'])
 
     def test_toggle_preserves_same_task_and_pending_action(self):
         w=self.w
