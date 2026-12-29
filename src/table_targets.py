@@ -221,6 +221,12 @@ def attach(src, a, edge, board, details):
     if any(p is None for p in points):
         return
     b._hand_points = points
+    # Keep the actual visible slots, before Tracker can fill an occluded row.
+    # These normalized coordinates never enter Board.public() or the log.
+    if b._own_turn and len(b.hand)%3 == 2:
+        slots = sorted((round((y-690)/90), x+w/2, y+h/2, tile)
+                       for area, (x,y,w,h), tile, _ in details if area == 0)
+        b._river_slots = tuple((x,y,t) for _,x,y,t in slots)
     refresh_buttons(b)
 
 
@@ -252,7 +258,80 @@ def refresh_buttons(b):
     b._buttons = {label: dest for label, dest in raw.items() if label in allowed and dest}
 
 
-def verify_discard(src,key,point,model):
+def _wait_panel(src):
+    """Find the gold top and bottom rails of the navy wait preview."""
+    from vision import normalized, WaitForTable
+    try:
+        a, _ = normalized(src)
+    except WaitForTable:
+        return None
+    # The panel widens with the number of waits. Its upper edge can move
+    # when a warning is shown. Ignore the decorative leaves at the corners.
+    blue, green, red = cv2.split(a[720:1100,920:1640].astype(np.int16))
+    gold = (red > 150) & (green > 100) & (red > blue+60) & (green > blue+30)
+    navy = (blue < 82) & (green < 55) & (red < 50) & (blue > red+14)
+    rails = np.flatnonzero(gold[:,290:430].mean(axis=1) > .80)
+    upper, lower = rails[rails < 150], rails[rails > 343]
+    if len(upper) < 3 or len(lower) < 2:
+        return None
+    top, bottom = upper[-1], lower[0]
+    if (navy[top+1:top+10,290:430].mean() < .55 or
+            navy[bottom-8:bottom,290:430].mean() < .55):
+        return None
+    # Bound the continuous rail at the center, not unrelated gold UI.
+    band = gold[lower].mean(axis=0) >= .5
+    left = 360 - np.argmax(np.r_[~band[359::-1],True])
+    right = 360 + np.argmax(np.r_[~band[360:],True])
+    if left > 265 or right < 455:
+        return None
+    # The right corner has a leaf extending past the panel. Use the
+    # shorter half of the centered rail plus the beveled corner width.
+    half = min(360-left, right-360)+26
+    if cv2.countNonZero(cv2.inRange(a[880:1015,1280-half:1280+half],
+                                   (172,172,172),(255,255,255))) < 3000:
+        return None
+    return (1280-half, 720+upper[0], 1280+half, 720+lower[-1])
+
+
+def _covered_wait(src, before, b, index):
+    """Only the selected tenpai tile can explain a missing river under the HUD."""
+    from melds import own_river_size
+    old = getattr(before, '_river_slots', ())
+    fresh = getattr(b, '_river_slots', ())
+    if (not old or not 6 <= len(fresh) < len(old)
+            or before._client_size != b._client_size
+            or before.hand != b.hand or before.rivers[1:] != b.rivers[1:]
+            or before.indicators != b.indicators or before.melds != b.melds
+            or before.riichi != b.riichi or before.banned or b.incoming >= 0
+            or len(old) != own_river_size(b)
+            or [t for _,_,t in old] != before.rivers[0]
+            or [t for _,_,t in fresh] != b.rivers[0]):
+        return False
+    x,y = b._hand_points[index]
+    h = src.shape[0]
+    if (b.hand[index] in b.hand[index+1:]
+            or abs(x-before._hand_points[index][0]) > .02*h
+            or not .024*h < before._hand_points[index][1]-y < .06*h
+            or any(abs(py-before._hand_points[i][1]) > .015*h
+                   for i,(_,py) in enumerate(b._hand_points) if i != index)
+            or waits(tuple(counts(b.hand[:index]+b.hand[index+1:])))[0] != 0):
+        return False
+    panel = _wait_panel(src)
+    if not panel:
+        return False
+    left,top,right,bottom = panel
+    j = 0
+    for x,y,tile in old:
+        if j < len(fresh) and abs(fresh[j][0]-x) <= 12 and abs(fresh[j][1]-y) <= 14:
+            if fresh[j][2] != tile:
+                return False
+            j += 1
+        elif not (left <= x <= right and top <= y <= bottom):
+            return False
+    return j == len(fresh)
+
+
+def verify_discard(src,key,point,model,before=None):
     """Re-read the exact live hand and turn before a repeated discard."""
     from vision import WaitForTable
     from engine import title
@@ -262,12 +341,15 @@ def verify_discard(src,key,point,model):
         return False
     if (not b._own_turn or b._prompt or b._raw_buttons or b.warnings or b.check()
             or not b._hand_points or len(b.hand)%3!=2 or b.missing or b.riichi[0]
-            or (b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand))!=key[:6]
-            or tuple(b.rivers[0])!=key[7][0]):
+            or (b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand))!=key[:6]):
         return False
-    slots=[t for p,t in zip(b._hand_points,b.hand)
+    slots=[i for i,p in enumerate(b._hand_points)
            if max(abs(x-y) for x,y in zip(point,p))<=12]
-    return len(slots)==1 and '切'+title(slots[0])==key[-1]
+    if len(slots)!=1 or '切'+title(b.hand[slots[0]])!=key[-1]:
+        return False
+    return (tuple(b.rivers[0])==key[7][0] or
+            (before is not None and tuple(before.rivers[0])==key[7][0]
+             and _covered_wait(src,before,b,slots[0])))
 
 
 def verify_riichi_button(src, key, point, model):

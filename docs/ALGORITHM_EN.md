@@ -42,6 +42,8 @@ Low-confidence crops can be classified again in a different orientation. Animati
 
 On the player's ordinary discard turn with no action prompt, the visible rivers should contain `70 − tiles left − kans − 1` tiles in total. Chi and pon remove a discard and allow a play without drawing. Each kan requires a replacement draw. If the recorded river has one extra tile at the end, the tracker can correct it after two stable observations agree with the wall count, hand, melds and other rivers. A retry still needs a fresh check of the turn, hand, river and target position. The [river regression tests](../tests/test_river_recovery.py) exercise this sequence.
 
+The first tap may only raise a tile. If discarding it would leave the hand in tenpai, a wait preview can cover the third row of discards. The reader compares the original river positions with every visible discard and checks the wall count. It can retry through this preview only if the same tile remains raised, every missing position lies under the panel and the rest of the table and turn still match. Confirmation still requires a new discard in two successive frames. See the [wait preview tests](../tests/test_wait_retry.py).
+
 ## 3. Inventory and legal actions
 
 [engine.py](../src/engine.py) encodes shape as 34 counts. A red five and a regular five share a shape index. For face $i$, let $H_i,R_i,M_i,I_i$ count its copies in the player's hand, all rivers, all fixed groups and the indicators. The unseen count and total pool size are

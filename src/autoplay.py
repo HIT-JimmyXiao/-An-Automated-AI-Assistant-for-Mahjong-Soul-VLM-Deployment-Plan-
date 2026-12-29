@@ -166,6 +166,7 @@ class Session:
         self.status='等待识别'+room+' · '+mode
         self.count=self.confirmations=0
         self.awaiting=None
+        self._discard_board=None
         self.last_feedback=''
         self.unreadable=None
         self.skip_visible=False
@@ -320,6 +321,7 @@ class Session:
             self.confirmations+=1
             self.last_feedback='画面已变 · '+label
             self.awaiting=None
+            self._discard_board=None
             if self.log:
                 if hand and label.startswith(('切','立直')):
                     self.river_check=(label,rivers,monotonic()+2.6,None)
@@ -386,6 +388,7 @@ class Session:
         if geometry!=self.geometry:
             if self.geometry is not None:
                 self.pair=self.unreadable=self.pending=None
+                self._discard_board=None
             self.geometry=geometry
         return True
 
@@ -488,7 +491,8 @@ class Session:
                 return False
             elif repeat and label.startswith('切') and model is not None:
                 from table_targets import verify_discard
-                if not verify_discard(current,key,point,model):
+                before=self._discard_board if self.awaiting and self.last==key else None
+                if not verify_discard(current,key,point,model,before) or monotonic()-now>1.:
                     self.pair=None
                     self.status='手牌或轮次变化，取消重试'
                     return False
@@ -644,8 +648,14 @@ class Session:
             self.status='复核 · '+label
             return
         intent=RiichiAttempt(deepcopy(b),discard,key,report,now) if discard else None
+        # The raised tile may show a wait preview covering the river until
+        # the second press. Retain the unoccluded evidence for this turn only.
+        before=self._discard_board if self.awaiting and self.last==key else None
         if self.send(grab,img,point,label,key,model,riichi=intent):
-            if self.log:self.log.sent(b,report,label,self.last_point,self.retries)
+            self._discard_board=None
+            if label.startswith('切') and len(b.rivers[0])>6 and getattr(b,'_river_slots',()):
+                self._discard_board=before if before is not None else deepcopy(b)
+            if self.log:self.log.sent(self._discard_board or b,report,label,self.last_point,self.retries)
 
     def menu(self,grab,img):
         with self._menu_gate:
