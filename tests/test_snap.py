@@ -39,20 +39,26 @@ class SnapTests(unittest.TestCase):
             self.assertFalse(b.check())
 
     def test_riichi_offers_and_kan_correction(self):
-        for stamp,expected,wait,raw in [
-            ('pass','切1万',{'2m':4},1917.891),
-            ('declare','立直 → 切7万',{'5p':3,'8p':3},1552.4211)]:
+        for stamp,recorded,wait,raw,scores in [
+            ('pass','切1万',{'2m':4},1917.891,(4136.3653,4167.4952)),
+            ('declare','立直 → 切7万',{'5p':3,'8p':3},1552.4211,(5538.8282,5594.6954))]:
             p=Path(__file__).resolve().parents[1]/'live'/'verify'/('riichi_'+stamp+'.json')
             if not p.exists():self.skipTest('Optional recorded East 4 offers')
             row=next(e for e in json.loads(p.read_text(encoding='utf8')) if e.get('board'))
+            # Keep the original log intact. Both offers predate tempo and ura.
+            self.assertEqual(row['best'],recorded)
+            self.assertAlmostEqual(row['options'][0]['utility'],raw,places=3)
             b=Board(**row['board'])
             self.assertIn('立直',b.prompts)
-            for adjust in (False,True):
+            for adjust,score in enumerate(scores):
                 if adjust:b.melds[3][0].append('2z')
-                r=analyze(b)
-                self.assertEqual(r['best']['label'],expected)
-                riichi=next(c for c in r['options'] if c['action']=='立直')
+                with patch('gpu_tree.simulate',return_value={}):
+                    r=analyze(b)
+                riichi=r['best']
+                self.assertEqual(riichi['label'],'立直 → 切7万')
+                self.assertGreater(riichi['riichi_bonus'],0.)
+                self.assertGreater(riichi['ura_ev'],0.)
                 self.assertEqual({w['tile']:w['n'] for w in riichi['waits']},wait)
-                if not adjust:self.assertAlmostEqual(r['best']['utility'],raw,places=3)
+                self.assertAlmostEqual(riichi['utility'],score,places=3)
 
 if __name__=='__main__':unittest.main()
