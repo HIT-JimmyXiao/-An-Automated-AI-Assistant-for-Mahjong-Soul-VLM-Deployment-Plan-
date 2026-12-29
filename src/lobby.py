@@ -6,6 +6,7 @@ All coordinates refer to the *original* client area. A suggestion is not a
 receipt of execution. The next page must independently show its own labels.
 """
 from dataclasses import dataclass
+from copy import copy
 from base64 import b64decode
 from time import monotonic
 import re
@@ -28,7 +29,7 @@ _CONVERT = str.maketrans({
 })
 _ROOMS = {'铜之间', '银之间', '金之间', '玉之间', '王座之间'}
 _HOME = {'友人场','比赛场','大会室','活动场','休闲场','特殊场'}
-_OTHER = (_ROOMS - {'银之间'}) | _HOME
+SUPPORTED_ROOMS = ('银之间','铜之间')
 _MODES = {p+'人'+d+suffix for p in '三四' for d in '东南' for suffix in ('','风','场','风场')}
 _RETURN = {'返回大厅','回到大厅','返回主界面','回到首页','返回首页'}
 _REPLAY = {'再来一场','再来一局','再战一场','再战一次','再次匹配'}
@@ -100,16 +101,28 @@ def _glyph(code, height):
     return np.unpackbits(np.frombuffer(b64decode(code),np.uint8)).reshape(height,-1)*255
 
 
+def _bronze_heading():
+    """Mode menus share 之間. Match the distinct left glyph in full."""
+    from room_title import _GLYPHS
+    ref=cv2.resize(_glyph(_SILVER[0][2],18),(104,36))
+    ref[:,:36]=0
+    glyph=_GLYPHS['铜'][2:17,2:17]
+    ref[5:34,4:36]=cv2.resize((glyph*85).astype(np.uint8),(32,29))
+    return ref
+
+
 def _room_layout(img):
     h,w = img.shape[:2]
     for cols in dict.fromkeys((round(684*w/h),1280)):
         a = cv2.resize(img,(cols,684),interpolation=cv2.INTER_AREA)
         x0 = round(.48*cols)
         header = _ink(a[128:214,x0:], 'gold')
-        for group in (_RANKED, _SILVER):
+        for group,bronze in ((_RANKED,False),(_SILVER,False),(_SILVER,True)):
             name,_,code = group[0]
-            ref = _glyph(code,18)
-            ref2 = cv2.resize(ref,(104,36),interpolation=cv2.INTER_LINEAR)
+            if bronze:
+                name,ref2='铜之间',_bronze_heading()
+            else:
+                ref2=cv2.resize(_glyph(code,18),(104,36),interpolation=cv2.INTER_LINEAR)
             sim = cv2.matchTemplate(header,ref2,cv2.TM_CCOEFF_NORMED)
             _,quality,_,(u,v) = cv2.minMaxLoc(sim)
             if quality < .71:
@@ -307,10 +320,15 @@ def _reward_shape(img):
 
 
 class Lobby:
-    def __init__(self, mode='四人东'):
+    def __init__(self, mode='四人东', room='银之间'):
         self.mode = _norm(mode)
         if self.mode not in ('四人东','四人南'):
             raise ValueError('仅可选择四人东或四人南')
+        if room not in SUPPORTED_ROOMS:raise ValueError('仅可选择银之间或铜之间')
+        self.room=room
+        self.expected=room+self.mode
+        self.other=(_ROOMS-{room})|_HOME
+        self.seen_title=''
         self._ocr = None
         self._stage = 'unknown'
         self._entered = 0.
@@ -331,13 +349,36 @@ class Lobby:
         return self._ocr
 
     def _title(self, img):
-        # A single recognition crop is much cheaper than detecting the entire board.
-        k = img.shape[0] / 1369
-        roi = img[round(243*k):round(291*k), round(69*k):round(350*k)]
-        lines, _ = self._engine()(np.ascontiguousarray(roi), use_det=False)
-        if not lines or len(lines) != 1:
-            return '', 0.
-        return _norm(lines[0][0]), float(lines[0][1])
+        from room_title import read_title
+        return read_title(img,self._engine())
+
+    @property
+    def mismatch(self):
+        if self.seen_title and self.seen_title!=self.expected:
+            return '房间不符 · 当前'+self.seen_title+' · 已选'+self.expected
+        return ''
+
+    def _remember_title(self,text,confidence):
+        # Never send arbitrary OCR text (including names) to the status file.
+        if confidence>=.93 and any(text==r+m for r in _ROOMS for m in _MODES):
+            self.seen_title=text
+            if text!=self.expected:self._verified=None
+
+    def resolve_title(self,img,line):
+        """A cropped or dimmed first glyph needs independent visual evidence."""
+        title,score=_norm(line[0]),line[1]
+        opposite='南' if self.mode=='四人东' else '东'
+        foreign='铜' if self.room=='银之间' else '银'
+        if title==self.expected or any(t in title for t in
+                (opposite,foreign,'三','金','玉','王座',*_HOME,*_BLOCK)):
+            self._remember_title(title,score)
+            return line
+        if not title.endswith('之间'+self.mode):
+            return line
+        name,confidence=self._title(img)
+        self._remember_title(name,confidence)
+        if name==self.expected and confidence>=.93:return name,confidence
+        return line
 
     def note_table(self, img):
         """Verify the actual in-game title. An uncertain read revokes replay."""
@@ -349,7 +390,8 @@ class Lobby:
             text, confidence = self._title(img)
         except Exception:
             return False
-        if confidence >= .93 and text == '银之间' + self.mode:
+        self._remember_title(text,confidence)
+        if confidence >= .93 and text == self.expected:
             self._verified = monotonic()
         return self.confirmed
 
@@ -375,7 +417,7 @@ class Lobby:
              (1280,647,380,44),(1280,731,160,31),(1503,1007,90,39)])
         if len(results)!=5 or min(c for t,c in results)<.90:return None
         header,query,mode,end,cancel=[_norm(txt) for txt,_ in results]
-        if (header!='再来一场' or query!='要再进行一场' or mode!='段位场银之间'+self.mode
+        if (header!='再来一场' or query!='要再进行一场' or mode!='段位场'+self.expected
                 or not re.fullmatch(r'的匹配对局[吗嗎]?\?',end) or cancel!='取消'):
             return None
         return _Word('确认',1.,*point,True)
@@ -388,10 +430,11 @@ class Lobby:
         if img.shape[0]<650 and len(lines)==3 and lines[0][1]<.90:
             bright=cv2.convertScaleAbs(img,alpha=2.4)
             check=self._fixed_words(bright,[(274,267,150,24)])
-            if len(check)==1 and _norm(lines[0][0]) in ('银之间'+self.mode,'银之间四人束'):
+            if len(check)==1 and _norm(lines[0][0]) in (self.expected,self.room+'四人束'):
                 lines=[check[0],*lines[1:]]
+        if len(lines)==3:lines=[self.resolve_title(img,lines[0]),*lines[1:]]
         if len(lines)!=3 or any(p<.90 for _,p in lines):return None
-        if [_norm(s) for s,_ in lines]!=['银之间'+self.mode,'终局','获得']:return None
+        if [_norm(s) for s,_ in lines]!=[self.expected,'终局','获得']:return None
         h,w=img.shape[:2]
         return w//2,round(h*.642)
 
@@ -425,20 +468,21 @@ class Lobby:
         results=self._fixed_words(img,boxes)
         if summary and len(results)==len(boxes) and h<650 and results[0][1]<.90:
             check=self._fixed_words(cv2.convertScaleAbs(img,alpha=2.4),[(274,267,150,24)])
-            if len(check)==1 and _norm(results[0][0]) in ('银之间'+self.mode,'银之间四人束'):
+            if len(check)==1 and _norm(results[0][0]) in (self.expected,self.room+'四人束'):
                 results=[check[0],*results[1:]]
         if len(results)!=len(boxes) or not results[1][1]>=.90:return []
+        results=[self.resolve_title(img,results[0]),*results[1:]]
         room,header,progress=[_norm(txt) for txt,_ in results[:3]]
         if header!='终局':return []
         # Winner artwork sometimes covers the room name. Only carry forward
         # this client's unexpired table check for a complete four-seat ranking.
         # This path cannot select a room, request a rematch or renew the check.
-        expected='银之间'+self.mode
+        expected=self.expected
         if room!=expected or not results[0][1]>=.90:
             opposite='南' if self.mode=='四人东' else '东'
             if (not self.confirmed or summary or blue_fraction>=.10
-                    or not results[0][1]<.90 or any(s in room for s in _OTHER | set(_BLOCK))
-                    or any(s in room for s in ('铜','金','玉','王座','三',opposite))
+                    or not results[0][1]<.90 or any(s in room for s in self.other | set(_BLOCK))
+                    or any(s in room for s in ('铜' if self.room=='银之间' else '银','金','玉','王座','三',opposite))
                     or not _standing_scores(results[3:7]) or not _rank_layout(img)):
                 return []
             return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),
@@ -493,12 +537,13 @@ class Lobby:
         """Recheck the room and current hand after a connection interruption."""
         self._candidate=self._verified=self._prior=self._last=None
         self._stage='unknown'
+        self.seen_title=''
 
     def _words(self, img):
         h,w = img.shape[:2]
         reward=self._reward_page(img)
         if reward:
-            return [_Word('银之间'+self.mode,1.,w//4,h//5,True),
+            return [_Word(self.expected,1.,w//4,h//5,True),
                     _Word('终局',1.,w//2,h//12,True),_Word('获得奖励',1.,*reward,True)]
         finish=self._finish_page(img)
         if finish:return finish
@@ -549,7 +594,7 @@ class Lobby:
             self._verified = None
             return '弹窗或交易待核，暂不操作', None, None
         titles = {s for s in labels if '之间' in s and ('人东' in s or '人南' in s)}
-        if titles and titles != {'银之间' + self.mode}:
+        if titles and titles != {self.expected}:
             self._verified = None
             return '对局来源不符', None, None
 
@@ -557,15 +602,15 @@ class Lobby:
         back = pick(_RETURN, top=.50, bottom=.98)
         if '获得奖励' in labels:
             blank=pick({'获得奖励'},left=.48,top=.63,bottom=.66)
-            if (labels=={'终局','银之间'+self.mode,'获得奖励'} and len(words)==3
+            if (labels=={'终局',self.expected,'获得奖励'} and len(words)==3
                     and all(v.anchored for v in words) and blank and blank.x<=.52*w):
                 return REWARD_ACTION,blank,'table'
             return '等待明确的对局结算',None,None
-        if (replay and labels=={'终局','银之间'+self.mode,'再来一场'} and len(words)==3
+        if (replay and labels=={'终局',self.expected,'再来一场'} and len(words)==3
                 and all(v.anchored for v in words) and replay.y>.88*h and replay.x>.66*w):
-            return '银之间'+self.mode+' · 再来一场',replay,'queue'
+            return self.expected+' · 再来一场',replay,'queue'
         stage=labels & {'最终顺位','段位分',SUMMARY_STAGE}
-        if (len(stage)==1 and labels=={'终局','银之间'+self.mode,'确认'}|stage
+        if (len(stage)==1 and labels=={'终局',self.expected,'确认'}|stage
                 and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
             if any(v.from_table for v in words):
                 if stage!={'最终顺位'} or not self.confirmed:
@@ -576,12 +621,12 @@ class Lobby:
             return stage.pop()+' · 确认',pick({'确认'},left=.65,top=.80,bottom=.98),'table'
         final = bool(_FINAL & strong or (replay and back))
         if labels & (_REPLAY | _RETURN | _FINAL):
-            if labels & (_OTHER | (_MODES - {self.mode}) | {'段位场'}):
+            if labels & (self.other | (_MODES - {self.mode}) | {'段位场'}):
                 self._verified = None
                 return '结算来源不明确', None, None
             if self.confirmed and final:
                 if replay:
-                    return '银之间' + self.mode + ' · 再来一场', replay, 'queue'
+                    return self.expected + ' · 再来一场', replay, 'queue'
                 if back:
                     return '结算 · 返回大厅', back, 'returned'
                 ok = pick({'确认','确定','继续','下一步'}, top=.55, bottom=.98)
@@ -598,17 +643,17 @@ class Lobby:
         rooms = labels & _ROOMS
         anchored = bool(words) and all(v.anchored for v in words)
         if modes:
-            if (self._stage != 'silver' and not anchored) or rooms != {'银之间'} or '银之间' not in strong or labels & _HOME:
+            if (self._stage != 'room' and not anchored) or rooms != {self.room} or self.room not in strong or labels & _HOME:
                 return '房间或模式未确认', None, None
             mode = pick({self.mode + suffix for suffix in ('','风','场','风场')}, left=.30)
             if mode and len(strong & _MODES) >= 2:
-                return '银之间 · ' + self.mode, mode, 'queue'
+                return self.room+' · ' + self.mode, mode, 'queue'
             return '等待明确的' + self.mode + '按钮', None, None
         if rooms:
             if (self._stage == 'ranked' or anchored) and len(strong & _ROOMS) >= 2 and not labels & _HOME:
-                silver = pick({'银之间'}, left=.30)
-                if silver:
-                    return '选择银之间', silver, 'silver'
+                selected = pick({self.room}, left=.30)
+                if selected:
+                    return '选择'+self.room, selected, 'room'
             return '等待段位场房间列表', None, None
         if '段位场' in strong and strong & _HOME:
             rank = pick({'段位场'}, left=.48, top=.08, bottom=.88)
@@ -625,7 +670,7 @@ class Lobby:
         """Return (label, client point or None). No side effects on the client."""
         self._prior = None
         start = monotonic()
-        if self._stage in ('ranked','silver') and start - self._entered > 35:
+        if self._stage in ('ranked','room') and start - self._entered > 35:
             self._stage = 'unknown'
             self._candidate = None
         if not _valid(img):
@@ -643,7 +688,7 @@ class Lobby:
             self._candidate = None
             return '识别耗时较长，重看大厅', None
         if rematch:
-            label,target,following='确认匹配 · 银之间'+self.mode,rematch,'queue'
+            label,target,following='确认匹配 · '+self.expected,rematch,'queue'
         else:
             label, target, following = self._decide(words, w, h)
         if not target:
@@ -666,7 +711,32 @@ class Lobby:
             self._verified=now
         if following != 'table':
             self._verified = None
+            self.seen_title=''
         return label, (target.x, target.y)
+
+    def recheck_queue(self,img,label,point):
+        """Revalidate room-specific menu actions on the actual dispatch frame."""
+        if label not in ('选择'+self.room, self.room+' · '+self.mode,
+                         self.expected+' · 再来一场', '确认匹配 · '+self.expected):
+            return True
+        if not _valid(img):return False
+        probe=copy(self)
+        if self._prior is not None:
+            probe._stage,probe._entered,probe._verified=self._prior
+        start=monotonic()
+        try:
+            if label.startswith('确认匹配'):
+                target=probe._rematch(img)
+            else:
+                words=probe._words(img)
+                if label.endswith(' · 再来一场') and not any(
+                        v.text==self.expected and v.confidence>=.90 and not v.from_table for v in words):
+                    return False
+                actual,target,_=probe._decide(words,img.shape[1],img.shape[0])
+                if actual!=label:return False
+            return bool(target and (target.x,target.y)==point and monotonic()-start<2.)
+        except (ValueError,RuntimeError,TypeError,OSError,cv2.error):
+            return False
 
     def not_sent(self):
         """Roll back a suggestion rejected by the caller's fresh-frame checks."""

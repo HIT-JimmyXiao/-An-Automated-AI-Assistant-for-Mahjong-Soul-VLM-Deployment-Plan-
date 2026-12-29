@@ -159,7 +159,10 @@ class Window(QWidget):
         files=button('查看牌表文件',self.openfiles,'打开当前快照目录和 34 种牌的 CSV 表')
         files.setStyleSheet('border:0;color:#83d8bd;background:transparent;font-size:12px;padding:1px 2px;');foot.addWidget(files)
         ops=QHBoxLayout();ops.setSpacing(9);body.addLayout(ops)
-        self.room=QComboBox();self.room.addItems(['银之间 · 四人东','银之间 · 四人南'])
+        self.room=QComboBox();self.room.addItems(['银之间 · 四人东','银之间 · 四人南',
+                                                '铜之间 · 四人东','铜之间 · 四人南'])
+        self.adopt_btn=button('接管当前房间',self.adopt_room,'切换至当前房间并继续自动对局，保留本场结束后停止设置。')
+        self.adopt_btn.hide()
         self.auto_btn=button('自动打麻将',self.toggle_auto,'仅向独立牌桌内部发送点击，按 F8 停止。Steam 窗口只读。使用违规辅助有账号处罚风险。')
         self.host_btn=button('打开独立牌桌',self.open_host,'打开或找回独立牌桌。首次需你在游戏内登录。')
         self.bg_btn=button('转到后台',self.background,'将独立窗口移到屏幕外继续渲染。无需留出左屏，点此可恢复。')
@@ -169,7 +172,7 @@ class Window(QWidget):
         self.auto_note=QLabel();self.auto_note.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         self.auto_note.setStyleSheet('color:#f4c579;font-size:12px;')
         ops.addWidget(self.auto_note,1)
-        for item in (self.host_btn,self.bg_btn,self.room,self.finish_btn,self.auto_btn):ops.addWidget(item)
+        for item in (self.host_btn,self.bg_btn,self.room,self.adopt_btn,self.finish_btn,self.auto_btn):ops.addWidget(item)
         self.watch=QTimer(self);self.watch.timeout.connect(self.poll_auto);self.watch.start(90)
         self.timer=QTimer(self);self.timer.timeout.connect(self.check_age);self.timer.start(800)
         self.hotkey=QShortcut(QKeySequence('Space'),self);self.hotkey.activated.connect(self.toggle)
@@ -264,13 +267,26 @@ class Window(QWidget):
             self.open_host()
             return
         self.begin_auto(ident)
-    def begin_auto(self,ident):
+    def begin_auto(self,ident,*,finish_after=False):
         from autoplay import Session
         from decision_log import DecisionLog
         self.style_box.setCurrentIndex(0);self.wind.setCurrentIndex(0)
-        session=Session(('四人东','四人南')[self.room.currentIndex()],DecisionLog(self.writer.folder))
+        room,mode=self.room.currentData().split(' · ')
+        session=Session(mode,DecisionLog(self.writer.folder),room=room)
         session.target=ident
+        if finish_after:session.set_finish_after(True)
         self.transition('实时',auto=session)
+    def adopt_room(self):
+        from table_link import table_id
+        prior=self.auto
+        if not prior or prior.stopped.is_set() or not prior.lobby.mismatch:return
+        title=prior.lobby.seen_title
+        if title!=self.adopt_btn.property('tableTitle') or prior.target!=table_id():return
+        choice=self.room.findData(title[:3]+' · '+title[3:])
+        if choice<0:return
+        self.room.setCurrentIndex(choice)
+        self.begin_auto(prior.target,finish_after=prior.finish_after.is_set())
+        self.poll_auto()
     def toggle_finish(self,checked):
         # Do not restart the reader or discard an in-progress call or riichi.
         if self.auto:self.auto.set_finish_after(checked)
@@ -294,9 +310,17 @@ class Window(QWidget):
         if self.auto.confirmations!=self._progress_changes:
             self._progress_changes=self.auto.confirmations
             self.note_progress()
+            self._last_action=self._progress_time
         self._stalled=time.monotonic()-self._progress_at>=90
+        seen=self.auto.lobby.seen_title
+        can_adopt=bool(self.auto.lobby.mismatch and seen in ('铜之间四人东','铜之间四人南','银之间四人东','银之间四人南'))
+        if self.adopt_btn.property('tableTitle')!=seen:
+            self.adopt_btn.setProperty('tableTitle',seen)
+            if can_adopt:self.adopt_btn.setText('接管'+seen)
+        self.adopt_btn.setVisible(can_adopt)
         msg=('本场后停' if armed else '自动中')+'  ·  '+self.auto.status
-        if self._stalled:msg='90 秒未见进展 · '+msg
+        if self.auto.lobby.mismatch:msg=self.auto.lobby.mismatch
+        elif self._stalled:msg='90 秒未见进展 · '+msg
         counts=choose(f'发送 {self.auto.count} / 画面变化 {self.auto.confirmations}',
                       f'Sent {self.auto.count} / Screen changes {self.auto.confirmations}')
         self.notice(msg,msg+'\n'+counts+'   '+self.auto.last_feedback)
@@ -309,7 +333,11 @@ class Window(QWidget):
                    finish_after=bool(session and session.finish_after.is_set()),
                    status=session.status if session else self.stop_reason or '已关闭',last=session.last_feedback if session else '')
         if session:
-            state.update(last_progress=self._progress_time,stalled=self._stalled,
+            state.update(room=session.lobby.room,seen_title=session.lobby.seen_title,
+                         room_mismatch=bool(session.lobby.mismatch),room_verified=session.lobby.confirmed,
+                         last_board_change=self._last_board_change,last_action_change=self._last_action,
+                         last_verified_discard=session.log.last_verified if session.log else '',
+                         last_progress=self._progress_time,stalled=self._stalled,
                          recovery_changes=session.recoveries,last_recovery=session.last_recovery)
         if self.auto_signature==state:return
         try:
@@ -320,8 +348,10 @@ class Window(QWidget):
         if self.auto:self.auto.stop()
         self.start_when_ready=False;self.host_missing_since=None;self.stop_reason=reason
         self.auto=auto
+        self.adopt_btn.hide()
         self._progress_changes=0
         self._progress_board=None
+        self._last_board_change=self._last_action=''
         self.note_progress()
         self.publish_auto()
         self.auto_btn.setText('停止自动  F8' if auto else '自动打麻将')
@@ -418,11 +448,12 @@ class Window(QWidget):
         if ok:
             self.last_ok=now
             if self.auto and b.kyoku and b.left>=0:
-                # Rewriting the same snapshot or retrying a click is not progress.
+                # Opponents can keep playing while our client is blocked.
                 board=(b.round,b.kyoku,b.honba,b.left,tuple(map(len,b.rivers)))
                 if board!=self._progress_board:
                     self._progress_board=board
-                    self.note_progress()
+                    self._last_board_change=time.strftime('%Y-%m-%d %H:%M:%S')
+                    if self.auto.lobby.confirmed and b.riichi[0]:self.note_progress()
             if self.written!=b.signature() or now-self.last_write>1.5:
                 self.writer.publish(self.src,b,r,self.style_name());self.written=b.signature();self.last_write=now
             self.update_info(b,r,device)
@@ -525,6 +556,8 @@ def main():
     arg=argparse.ArgumentParser(description='RiichiDesk · 雀魂读牌台')
     arg.add_argument('--lang',choices=['zh','en'],help='Interface language / 界面语言')
     arg.add_argument('--cpu',action='store_true',help='CPU only / 仅使用 CPU')
+    arg.add_argument('--room',choices=('silver','bronze'),default='silver',
+                     help='Target ranked room / 目标段位房间')
     group=arg.add_mutually_exclusive_group();group.add_argument('--image');group.add_argument('--demo',action='store_true')
     group.add_argument('--paused',action='store_true')
     group.add_argument('--auto-east',action='store_true',help='Enable East autoplay / 四人东自动')
@@ -538,7 +571,7 @@ def main():
     if not handle:return 0
     win=Window(cpu=cfg.cpu);win.show()
     if cfg.auto_east or cfg.auto_south:
-        win.room.setCurrentIndex(int(cfg.auto_south));win.toggle_auto()
+        win.room.setCurrentIndex(2*int(cfg.room=='bronze')+int(cfg.auto_south));win.toggle_auto()
     elif cfg.demo:win.sample()
     elif cfg.image:win.transition('截图',str(Path(cfg.image).resolve()))
     elif not cfg.paused:win.toggle()

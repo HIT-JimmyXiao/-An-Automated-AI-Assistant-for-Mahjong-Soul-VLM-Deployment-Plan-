@@ -10,6 +10,7 @@ import threading
 
 import cv2
 import recovery
+import idle_notice
 from table_link import table_id,send_local
 from engine import title
 from actions import abort_choice
@@ -17,6 +18,11 @@ from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTI
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
+RECOVERY_ACTIONS=(recovery.RECONNECT,recovery.RETURN,idle_notice.IDLE)
+
+
+def _notice(img,lobby):
+    return recovery.detect(img,lobby) or idle_notice.detect(img,lobby)
 
 
 def retry_delay(label,n):
@@ -114,8 +120,8 @@ def plan(b,report):
 
 
 class Session:
-    def __init__(self,mode,log=None):
-        self.lobby=Lobby(mode)
+    def __init__(self,mode,log=None,*,room='银之间'):
+        self.lobby=Lobby(mode,room)
         self.log=log
         self.river_check=None
         self.stopped=threading.Event()
@@ -133,7 +139,7 @@ class Session:
         self.last_at=self.lobby_at=0.
         self.last_point=None
         self.retries=0
-        self.status='等待识别银之间 · '+mode
+        self.status='等待识别'+room+' · '+mode
         self.count=self.confirmations=0
         self.awaiting=None
         self.last_feedback=''
@@ -146,6 +152,7 @@ class Session:
         self._modal_sent=None
         self.recoveries=0
         self.last_recovery=''
+        self.awaiting_login=False
 
     def recover(self,grab,img):
         """Handle an in-match connection or away notice before reading tiles."""
@@ -170,10 +177,10 @@ class Session:
         prior=self._modal_candidate
         self._modal_candidate=None
         self._modal_check=now+.15
-        result=recovery.detect(img,self.lobby)
-        if not result or result[0] not in (recovery.RECONNECT,recovery.RETURN):
+        result=_notice(img,self.lobby)
+        if not result or result[0] not in RECOVERY_ACTIONS:
             self._modal_check=monotonic()+.65
-            self.status='弹窗或交易待核，暂不操作'
+            self.status=self.lobby.mismatch or '弹窗或交易待核，暂不操作'
             return True
         label,point=result
         if self.stopped.is_set() or monotonic()-now>4.:return True
@@ -190,6 +197,7 @@ class Session:
             self.awaiting=None
             self.verified_at=self.last_board_at=-100.
             self.lobby.invalidate_table()
+            if label==idle_notice.IDLE:self.awaiting_login=True
         return True
 
     def _modal_changed(self):
@@ -393,8 +401,8 @@ class Session:
             self.status='窗口变化，重新识别'
             return False
         if restoring:
-            if (label not in (recovery.RECONNECT,recovery.RETURN)
-                    or recovery.detect(current,self.lobby)!=(label,point)
+            if (label not in RECOVERY_ACTIONS
+                    or _notice(current,self.lobby)!=(label,point)
                     or monotonic()-now>2.):
                 self.status='目标移动，重新识别'
                 return False
@@ -403,6 +411,9 @@ class Session:
             self.status='弹窗或交易待核，暂不操作'
             return False
         if menu and label==REWARD_ACTION and self.lobby._reward_page(current)!=point:
+            self.status='目标移动，重新识别'
+            return False
+        if menu and not self.lobby.recheck_queue(current,label,point):
             self.status='目标移动，重新识别'
             return False
         if menu and label in (SUMMARY_ACTION,RANK_ACTION):
@@ -508,10 +519,11 @@ class Session:
         if not self.lobby.confirmed or now-self.verified_at>40:
             if now-self.verified_at<1.3:return
             self.verified_at=now
-            inset=max(0,round((img.shape[1]-img.shape[0]*16/9)/2))
-            if not self.lobby.note_table(img) and not (inset and self.lobby.note_table(img[:,inset:img.shape[1]-inset])):
-                self.status='等待确认银之间 · '+self.lobby.mode
+            if not self.lobby.note_table(img):
+                self.status=self.lobby.mismatch or '等待确认'+self.lobby.room+' · '+self.lobby.mode
+                self.pair=self.pending=self.unreadable=None
                 return
+            self.awaiting_login=False
         label,point,discard=plan(b,report)
         self.status=label
         if not point:
@@ -554,6 +566,10 @@ class Session:
             self.lobby.reset_candidate()
             self._lobby_epoch=epoch
         self.status,point=self.lobby.observe(img)
+        if self.awaiting_login:
+            if point:self.awaiting_login=False
+            elif self.status in ('等待大厅、结算或发牌','弹窗或交易待核，暂不操作'):
+                self.status='已下线 · 等待恢复登录'
         # The semi-transparent overlay changes very little of the full frame.
         # Two independent verified observations of the next step also prove
         # that the last result click landed, even when the pixel delta is small.

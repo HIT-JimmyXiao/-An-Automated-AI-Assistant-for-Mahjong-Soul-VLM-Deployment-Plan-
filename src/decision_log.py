@@ -106,6 +106,7 @@ class DecisionLog:
         self._size = None
         self._lines = 0
         self._pending = None
+        self.last_verified = ''
 
     def _append(self, row):
         data = (json.dumps(row, ensure_ascii=False, separators=(',', ':'),
@@ -178,7 +179,9 @@ class DecisionLog:
             discard = _observed_tile(before, current)
             match = (discard == target) if discard and target else None
             status = '未核对' if match is None else '一致' if match else '不一致'
-            self._append(dict(event='observed', id=ident, time=_now(), label=label,
+            timestamp=_now()
+            if match is True:self.last_verified=timestamp
+            self._append(dict(event='observed', id=ident, time=timestamp, label=label,
                               target=target, discard=discard, matches=match, status=status))
             return ident
         except Exception:

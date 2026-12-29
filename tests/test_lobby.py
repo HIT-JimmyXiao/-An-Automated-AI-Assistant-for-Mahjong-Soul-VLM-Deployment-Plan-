@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 import cv2
 import numpy as np
-from lobby import Lobby, _Word, _norm, _layout, _HOME_SHAPES, _RANKED, _SILVER, _glyph
+from lobby import Lobby, _Word, _norm, _layout, _HOME_SHAPES, _RANKED, _SILVER, _glyph, _bronze_heading
 
 
 IMAGE = np.zeros((720,1280,3), np.uint8)
@@ -191,6 +191,16 @@ class LobbyTests(unittest.TestCase):
                 label,point = l.observe(sample)
                 self.assertIn(action,label)
                 self.assertIsNotNone(point)
+
+    def test_bronze_menu_never_selects_silver_in_the_same_slot(self):
+        frame=glyph_page(_SILVER)
+        frame[153:189,870:974]=0
+        frame[153:189,870:974][_bronze_heading()>95]=(58,161,216)
+        self.assertEqual([v.text for v in _layout(frame)],['铜之间','四人东','四人南','三人东'])
+        for room in ('铜之间','银之间'):
+            lobby=Lobby(room=room)
+            self.assertIsNone(lobby.observe(frame)[1])
+            self.assertEqual(lobby.observe(frame)[1],(915,254) if room=='铜之间' else None)
 
     def test_join_midgame_and_return_safely(self):
         self.assertTrue(self.title())

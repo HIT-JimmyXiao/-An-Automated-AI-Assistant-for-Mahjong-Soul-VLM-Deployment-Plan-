@@ -110,6 +110,42 @@ class DeskControls(unittest.TestCase):
         self.assertIsNone(self.w.auto)
         self.assertFalse(self.latest()['enabled'])
 
+    def test_room_change_requires_explicit_selection_and_same_host(self):
+        w=self.w
+        w.auto_btn.click()
+        w.finish_btn.click()
+        old=w.auto
+        old.lobby.seen_title='铜之间四人东'
+        w.poll_auto()
+        self.assertEqual(self.latest()['room'],'银之间')
+        self.assertTrue(self.latest()['room_mismatch'])
+        self.assertIn('房间不符',w.auto_note.text())
+        self.assertFalse(w.adopt_btn.isHidden())
+        self.identity.return_value=(440,77,8.)
+        w.adopt_btn.click()
+        self.assertIs(old,w.auto)
+        self.identity.return_value=self.host
+        w.adopt_btn.click()
+        self.assertTrue(old.stopped.is_set())
+        self.assertTrue(w.auto.finish_after.is_set())
+        self.assertFalse(w.auto.lobby.confirmed)
+        self.assertEqual(self.latest()['room'],'铜之间')
+        self.assertTrue(w.adopt_btn.isHidden())
+
+    def test_unverified_table_changes_do_not_keep_automation_healthy(self):
+        from engine import Board
+        w=self.w
+        w.auto_btn.click()
+        w._progress_at-=96
+        with patch.object(w,'update_info'),patch.object(w.panel,'show_board'):
+            for left in (61,60):
+                w.on_result(w.tag,'',Board(kyoku=1,left=left),{'error':''},'CPU')
+        w.poll_auto()
+        info=self.latest()
+        self.assertTrue(info['last_board_change'])
+        self.assertFalse(info['last_action_change'] or info['last_verified_discard'])
+        self.assertTrue(info['stalled'])
+
     def test_explicit_open_is_single_and_does_not_start_play(self):
         self.w.host_btn.click()
         self.w.host_btn.click()

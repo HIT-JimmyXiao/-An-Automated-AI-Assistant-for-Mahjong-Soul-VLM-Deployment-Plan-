@@ -107,18 +107,21 @@ def detect(img, lobby):
         return None
     try:
         lines = lobby._fixed_words(img, [(274, 267, 150, 24), *boxes])
-        allowed = [('银之间' + lobby.mode,), *expected]
+        room = getattr(lobby, 'room', '银之间')
+        allowed = [(room + lobby.mode,), *expected]
         if len(lines) != len(allowed):
             return None
         # An inactive table is dimmed. At small sizes OCR sometimes reads
         # 東 as 束. A tighter, high-contrast reread must spell the exact room.
         if (h < 720 and .80 <= lines[0][1] < .90
-                and _norm(lines[0][0]) in ('银之间' + lobby.mode, '银之间四人束')):
+                and _norm(lines[0][0]) in (room + lobby.mode, room + '四人束')):
             high = cv2.addWeighted(img, 4., img, 0., -185)
             check = lobby._fixed_words(high, [(274, 267, 144, 23)])
             if len(check) != 1:
                 return None
             lines = [check[0], *lines[1:]]
+        if hasattr(lobby,'resolve_title'):
+            lines = [lobby.resolve_title(img,lines[0]), *lines[1:]]
         for (text, confidence), choices in zip(lines, allowed):
             if not confidence >= .90 or _norm(text).translate(_CHINESE) not in choices:
                 return None
