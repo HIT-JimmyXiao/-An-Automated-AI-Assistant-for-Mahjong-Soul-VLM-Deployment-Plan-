@@ -85,6 +85,43 @@ class DeskControls(unittest.TestCase):
             close.assert_called_once()
             self.assertTrue(w.restarting)
 
+    def test_bronze_fallback_updates_restart_and_status_without_new_session(self):
+        from lobby import Lobby
+        g=self.install_guard()
+        w=self.w
+        w.room.setCurrentIndex(1)
+        w.auto_btn.click()
+        session=w.auto
+        old=g.token
+        session.lobby=Lobby('四人南','铜之间')
+        session.room_switch.switched=True
+        w.poll_auto()
+        self.assertIs(session,w.auto)
+        self.assertEqual(w.room.currentData(),'铜之间 · 四人南')
+        self.assertTrue(self.latest()['bronze_fallback'])
+        self.assertTrue(self.latest()['resume_allowed'])
+        self.assertNotEqual(g.token,old)
+        self.assertEqual(g.args[-3:-1],('bronze','south'))
+        w.finish_btn.click()
+        self.assertFalse(self.latest()['resume_allowed'])
+        w.auto_btn.click()
+        self.assertFalse(self.latest()['resume_allowed'])
+
+    def test_request_for_current_generation_respects_new_discard(self):
+        g=self.install_guard()
+        w=self.w
+        w.auto_btn.click()
+        with patch('stall_guard.take_request',return_value=True),patch.object(w,'close') as close:
+            w.auto.log.last_verified='actual discard'
+            w.next_watch_check=0.
+            w.poll_auto()
+            close.assert_not_called()
+            self.assertGreater(g.deadline,time.monotonic()+1700)
+            w.next_watch_check=0.
+            w.poll_auto()
+            close.assert_called_once()
+            self.assertTrue(w.restarting)
+
     def test_schedule_stop_disarms_guard_and_cancel_restarts_clock(self):
         g=self.install_guard()
         w=self.w

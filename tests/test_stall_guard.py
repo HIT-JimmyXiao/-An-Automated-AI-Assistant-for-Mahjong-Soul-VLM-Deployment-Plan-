@@ -13,6 +13,29 @@ OTHER = (77, 42, 106.)  # Same handle and PID, different creation time.
 
 
 class StallGuardTests(unittest.TestCase):
+    def test_supervision_request_only_applies_to_same_stalled_panel_once(self):
+        import json
+        path=Mock()
+        path.is_file.return_value=True
+        path.stat.return_value.st_size=165
+        folder=Mock()
+        folder.__truediv__=Mock(return_value=path)
+        def check(pid=41,created=10.,progress=100.,when=499.):
+            path.read_text.return_value=json.dumps(dict(panel_pid=pid,panel_created=created,
+                verified_progress_epoch=progress,requested_at=when))
+            return sg.take_request(folder,41,10.,100.)
+        with patch('stall_guard.Path',return_value=folder),patch('stall_guard.wall_clock',return_value=500.):
+            self.assertFalse(check(pid=29))
+            self.assertFalse(check(created=11.))
+            path.unlink.assert_not_called()
+            self.assertFalse(check(progress=90.))
+            self.assertFalse(check(when=439.))
+            self.assertFalse(check(when=501.))
+            self.assertTrue(check())
+            path.is_file.return_value=False
+            self.assertFalse(check())
+            self.assertEqual(path.unlink.call_count,4)
+
     def setUp(self):
         self.now = 1000.
         self.sleep_count = 0

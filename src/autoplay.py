@@ -13,10 +13,11 @@ import threading
 import cv2
 import recovery
 import idle_notice
+import room_fallback
 from table_link import table_id,send_local
 from engine import title, INDEX, same_river_faces
 from actions import abort_choice, reactions
-from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION
+from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION, POINTS_ACTION
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
@@ -200,10 +201,15 @@ class Session:
         self.recoveries=0
         self.last_recovery=''
         self.awaiting_login=False
+        self.room_switch=room_fallback.RoomSwitch()
+        self.menu_step=self.menu_sent_at=''
+        self.menu_attempt=0
 
     def recover(self,grab,img):
         """Handle an in-match connection or away notice before reading tiles."""
         if self.stopped.is_set():return True
+        if self.room_switch.source is not None and self.room_switch.handle(self,grab,img,monotonic()):
+            return True
         if not recovery.modal_shape(img):
             self._modal_candidate=None
             self._modal_check=0.
@@ -469,9 +475,11 @@ class Session:
             self.status='等待画面变化 · '+label
             return False
         if repeat and menu and self.retries>=1:
-            # Only fully rechecked standings and summary pages can retry here.
-            # A new match request, a dialog or a generic OK never qualifies.
-            if label not in (SUMMARY_ACTION,RANK_ACTION) or now-self.last_at<min(60,10*(self.retries+1)):
+            # Retry only an independently verified result or rematch step.
+            # Never requeue via ordinary room selection or a generic OK.
+            verified_steps=(SUMMARY_ACTION,RANK_ACTION,POINTS_ACTION,REWARD_ACTION,
+                            self.lobby.expected+' · 再来一场','确认匹配 · '+self.lobby.expected)
+            if label not in verified_steps+room_fallback.ACTIONS or now-self.last_at<min(60,10*(self.retries+1)):
                 self.status='等待菜单变化 · '+label
                 return False
         if repeat and now-self.last_at<retry_delay(label,self.retries):
@@ -497,6 +505,10 @@ class Session:
                     or monotonic()-now>2.):
                 self.status='目标移动，重新识别'
                 return False
+        elif menu and label in room_fallback.ACTIONS:
+            if self.room_switch.probe(current,self.lobby)!=(label,point) or monotonic()-now>2.:
+                self.status='目标移动，重新识别'
+                return False
         elif recovery.modal_shape(current):
             self.pair=self.pending=self.unreadable=None
             self.status='弹窗或交易待核，暂不操作'
@@ -507,11 +519,11 @@ class Session:
         if menu and not self.lobby.recheck_queue(current,label,point):
             self.status='目标移动，重新识别'
             return False
-        if menu and label in (SUMMARY_ACTION,RANK_ACTION):
+        if menu and label in (SUMMARY_ACTION,RANK_ACTION,POINTS_ACTION):
             # The confirm button also appears on unrelated result pages.
             # Verify the headings, room, match end and button on this frame.
             words=self.lobby._finish_page(current,passive=True)
-            expected=SUMMARY_STAGE if label==SUMMARY_ACTION else '最终顺位'
+            expected={SUMMARY_ACTION:SUMMARY_STAGE,RANK_ACTION:'最终顺位',POINTS_ACTION:'段位分'}[label]
             if not (any(v.anchored and v.text==expected for v in words)
                     and any(v.anchored and v.text=='确认' and (v.x,v.y)==point for v in words)):
                 self.status='目标移动，重新识别'
@@ -612,6 +624,13 @@ class Session:
             self.skip_visible=True
         self.last=key
         self.last_at=monotonic()
+        if menu:
+            from time import strftime
+            self.menu_step=label
+            self.menu_sent_at=strftime('%Y-%m-%d %H:%M:%S')
+            self.menu_attempt=attempt+1
+            self.room_switch.sent(self.lobby,label,self.last_at)
+            if self.log:self.log.menu(label,self.lobby.expected,attempt)
         self.status=('已发送 · ' if not attempt else f'重新确认后第 {attempt} 次重试 · ')+label
         if key[0] in ('菜单','提示'):
             self.awaiting=(label,self.last_at,(),(),(),cv2.resize(img,(160,90),interpolation=cv2.INTER_AREA),img.shape[:2])
@@ -661,6 +680,8 @@ class Session:
         now=monotonic()
         if not self.bind(grab):return
         if b.kyoku and b.left>=0 and b.indicators:self.last_board_at=now
+        if self.room_switch.source is not None and b.kyoku and b.left>=0 and b.indicators and len(b.hand)%3 in (1,2):
+            self.room_switch.clear()
         expected=self.call_context()
         if expected is not None:
             if (b.kyoku and (b.round,b.kyoku,b.seat,b.honba,b.left)!=
@@ -771,9 +792,9 @@ class Session:
         # that the last result click landed, even when the pixel delta is small.
         if point and self.awaiting and not self.awaiting[2]:
             previous=self.awaiting[0]
-            if ((self.status in (REWARD_ACTION,SUMMARY_ACTION) and previous=='段位分 · 确认')
-                    or (previous==REWARD_ACTION and self.status==SUMMARY_ACTION)
-                    or (previous in (REWARD_ACTION,'段位分 · 确认') and self.status.endswith(' · 再来一场'))):
+            steps=(RANK_ACTION,POINTS_ACTION,REWARD_ACTION,SUMMARY_ACTION,
+                   self.lobby.expected+' · 再来一场','确认匹配 · '+self.lobby.expected)
+            if previous in steps and self.status in steps and steps.index(previous)<steps.index(self.status):
                 self.confirmations+=1
                 self.last_feedback='画面已变 · '+previous
                 self.awaiting=None

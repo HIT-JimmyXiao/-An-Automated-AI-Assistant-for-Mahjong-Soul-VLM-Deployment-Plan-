@@ -232,13 +232,18 @@ def _match_room_glyph(img):
     """Identify the room in the rematch question, including the non-shared strokes."""
     h,w=img.shape[:2]
     k=h/1369
-    transform=np.float32([[k,0,w/2+(1166-1280+.5)*k-.5],[0,k,(612+.5)*k-.5]])
-    patch=cv2.warpAffine(img,transform,(68,68),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP)
-    ink=cv2.resize(_ink(patch,'gold'),(24,24),interpolation=cv2.INTER_AREA)>108
-    for room,code in _MATCH_ROOM.items():
-        diff=ink^(_glyph(code,24)>0)
-        if diff.sum()<=44 and diff[:,12:].sum()<=27:return room
-    return ''
+    # At 540p the whole label can lie between pixel centers. Permit less
+    # than half a screen pixel of rounding with unchanged stroke thresholds.
+    offsets=((0,0),(1,1),(0,1),(1,0)) if h<650 else ((0,0),)
+    matches=set()
+    for dx,dy in offsets:
+        transform=np.float32([[k,0,w/2+(1166-1280+.5+dx)*k-.5],[0,k,(612+.5+dy)*k-.5]])
+        patch=cv2.warpAffine(img,transform,(68,68),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP)
+        ink=cv2.resize(_ink(patch,'gold'),(24,24),interpolation=cv2.INTER_AREA)>108
+        for room,code in _MATCH_ROOM.items():
+            diff=ink^(_glyph(code,24)>0)
+            if diff.sum()<=44 and diff[:,12:].sum()<=27:matches.add(room)
+    return matches.pop() if len(matches)==1 else ''
 
 
 def _valid(img):
@@ -257,6 +262,8 @@ REWARD_ACTION = '终局奖励 · 关闭'
 SUMMARY_STAGE = '宝匣与羁绊'
 SUMMARY_ACTION = SUMMARY_STAGE + ' · 确认'
 RANK_ACTION = '最终顺位 · 确认'
+POINTS_ACTION = '段位分 · 确认'
+_AGAIN = {'再来一场','再来一局'}
 
 
 def _rank_layout(img):
@@ -386,6 +393,10 @@ class Lobby:
     def resolve_title(self,img,line):
         """A cropped or dimmed first glyph needs independent visual evidence."""
         title,score=_norm(line[0]),line[1]
+        if title==self.expected and img.shape[0]<900 and .65<=score<.90:
+            # Validate the room glyph and mode separately at compact sizes.
+            name,confidence=self._title(img)
+            if name==title and confidence>=.93:return name,confidence
         opposite='南' if self.mode=='四人东' else '东'
         foreign='铜' if self.room=='银之间' else '银'
         if title==self.expected or any(t in title for t in
@@ -395,6 +406,10 @@ class Lobby:
         if not title.endswith('之间'+self.mode):
             return line
         name,confidence=self._title(img)
+        if not name and title=='之间'+self.mode:
+            # The dim score overlay can drop the leading character below
+            # the color threshold. A complete independent title is required.
+            name,confidence=self._title(cv2.convertScaleAbs(img,alpha=3.))
         self._remember_title(name,confidence)
         if name==self.expected and confidence>=.93:return name,confidence
         return line
@@ -431,6 +446,10 @@ class Lobby:
         # Only the precise "another ranked match" question can override the
         # ordinary veto on dialogs containing Cancel. Validate all five lines.
         point=_locate_gold(img,1053,1007,_MATCH_GOLD)
+        if not point and img.shape[0]<650 and _match_room_glyph(img)==self.room:
+            large=cv2.resize(img,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
+            match=_locate_gold(large,1053,1007,_MATCH_GOLD)
+            if match:point=tuple(round(v/2) for v in match)
         if not point:return None
         results=self._fixed_words(img,[(1280,314,145,46),(1280,560,152,34),
              (1280,647,380,44),(1280,731,160,31),(1503,1007,90,39)])
@@ -442,7 +461,8 @@ class Lobby:
         if glyph and glyph!=self.room:return None
         if glyph==self.room and mode in ('段位场之间'+self.mode,'段位场鋼之间'+self.mode):
             mode='段位场'+glyph+self.mode
-        if (header!='再来一场' or query!='要再进行一场' or mode!='段位场'+self.expected
+        if (header not in _AGAIN or query not in ('要再进行一场','要再进行一局')
+                or mode!='段位场'+self.expected
                 or not re.fullmatch(r'的匹配对局[吗嗎]?\?',end) or cancel!='取消'):
             return None
         return _Word('确认',1.,*point,True)
@@ -463,13 +483,30 @@ class Lobby:
         h,w=img.shape[:2]
         return w//2,round(h*.642)
 
+    def _wide_progress(self,img):
+        """A four-digit progress scale can clip the ends of the usual crop."""
+        h,w=img.shape[:2]
+        k=h/1369
+        cx,cy=round(w/2+910*k),round(670*k)
+        dx,dy=round(150*k),round(38*k)
+        if cx-dx<0 or cx+dx>w:return False
+        blue,green,red=cv2.split(img[cy-dy:cy+dy,cx-dx:cx+dx].astype(np.int16))
+        cyan=(blue>128)&(green>117)&(blue-red>55)&(green-red>26)
+        if not .04<cyan.mean()<.24:return False
+        if any(part.mean()<.015 for part in np.hsplit(cyan,2)):return False
+        # Both wider reads must independently agree on every digit.
+        lines=self._fixed_words(img,[(2190,670,136,34),(2190,670,148,39)])
+        if len(lines)!=2 or not all(p>=.94 for _,p in lines):return False
+        first,second=(_norm(t) for t,_ in lines)
+        return first==second and bool(re.fullmatch(r'[0-9]{1,5}/[1-9][0-9]{3,4}',first))
+
     def _finish_page(self,img,*,passive=False):
         # The animated results leave the underlying playfield visible. OCR
         # often drops the second character of 確認. Verify the actual strokes,
         # the full room title, 終局 and all four score rows before accepting.
         h,w=img.shape[:2]
         point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
-        if not point and h<650 and (_summary_shape(img) or _rank_layout(img)):
+        if not point and h<650:
             # Re-read the same strokes at subpixel resolution on tiny clients.
             large=cv2.resize(img,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
             match=_locate_gold(large,2276,1255,_CONFIRM_GOLD)
@@ -488,7 +525,9 @@ class Lobby:
         summary=_summary_shape(img)
         if summary:
             boxes[:2]=[(274,267,140,26),(1250,111,69,40)]
-        if replay_visible and (passive or self._stage in ('table','unknown')):
+        # A local click only requests a transition. The same blue button
+        # can still be visible with stage='queue' when it was ignored.
+        if replay_visible:
             boxes.extend([(1914,1255,105,38),(1914,1255,135,30)])
         results=self._fixed_words(img,boxes)
         if summary and len(results)==len(boxes) and h<650 and results[0][1]<.90:
@@ -515,11 +554,20 @@ class Lobby:
                     _Word('最终顺位',1.,w//2,h//2,True),_Word('确认',1.,*point,True)]
         # Verify the blue replay button in two independent crops next to
         # the gold confirm button. Avoid a full-page OCR timeout at 720p.
-        if (len(results)==9
-                and all(_norm(t)=='再来一场' and p>=.90 for t,p in results[7:])):
+        if (h<900 and len(results)==9 and _norm(results[7][0]) in _AGAIN
+                and _norm(results[7][0])==_norm(results[8][0])
+                and .82<=min(p for _,p in results[7:])<.90):
+            # Small clients sometimes crop the lower strokes. Require two
+            # taller rereads of exactly the same phrase at full confidence.
+            reread=self._fixed_words(img,[(1914,1255,115,40),(1914,1255,137,44)])
+            if len(reread)==2 and all(_norm(t)==_norm(results[7][0]) and p>=.90 for t,p in reread):
+                results=[*results[:7],*reread]
+        if (len(results)==9 and _norm(results[7][0]) in _AGAIN
+                and all(_norm(t)==_norm(results[7][0]) and p>=.90 for t,p in results[7:])):
             return [_Word(room,1.,round(274*k),round(267*k),True),
                     _Word(header,1.,w//2,round(108*k),True),
                     _Word('再来一场',1.,cx,cy,True)]
+        if blue_fraction>=.10:return []
         progress_ok=False
         if re.fullmatch(r'\d{1,5}/[1-9]\d{2,4}',progress):
             confidence=results[2][1]
@@ -532,7 +580,7 @@ class Lobby:
                              and _norm(check[0][0])==progress)
         if summary and blue_fraction<.10:
             stage=SUMMARY_STAGE
-        elif progress_ok:
+        elif progress_ok or self._wide_progress(img):
             stage='段位分'
         else:
             if not _standing_scores(results[3:7]):return []
@@ -574,6 +622,7 @@ class Lobby:
         if finish:return finish
         # A failed ranking check must not become a generic OCR "Confirm".
         if _rank_layout(img):return [_Word('顺位待核',0.,0,0)]
+        if _summary_shape(img):return [_Word('终局待核',0.,0,0)]
         labels = _layout(img)
         if labels:
             return labels
@@ -595,13 +644,24 @@ class Lobby:
         if not crops:
             return []
         lines, _ = engine.text_rec(crops)
-        return [_Word(_norm(text), float(conf), *point)
-                for point, (text,conf) in zip(centers,lines) if conf >= .55]
+        words=[]
+        k=h/1369
+        for point,(text,conf) in zip(centers,lines):
+            if not conf>=.55:continue
+            label=_norm(text)
+            if (label=='之间'+self.mode and abs(point[0]-(w/2-1006*k))<=52*k
+                    and abs(point[1]-267*k)<=34*k):
+                # A transient missing 銅 during the hand-to-results transition
+                # must not invalidate an independently verified title.
+                label,conf=self.resolve_title(img,(label,conf))
+            words.append(_Word(label,float(conf),*point))
+        return words
 
     def _decide(self, words, w, h):
         """Return (status, matched word, next stage), or a passive status."""
         labels = {v.text for v in words}
         if '顺位待核' in labels:return '等待核对终局房间和四家分数',None,None
+        if '终局待核' in labels:return '等待明确的对局结算',None,None
         strong = {v.text for v in words if v.confidence >= .84}
         def pick(accepted, left=.05, top=.10, bottom=.96):
             matches = [v for v in words if v.text in accepted]

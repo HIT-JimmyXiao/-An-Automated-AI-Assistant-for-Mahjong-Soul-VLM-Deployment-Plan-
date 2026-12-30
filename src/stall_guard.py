@@ -12,6 +12,8 @@ import struct
 import subprocess
 import sys
 import time
+from time import time as wall_clock
+import json
 import zlib
 
 import psutil
@@ -23,6 +25,23 @@ STOP_KEY = 77
 PANEL = SRC / 'app.py'
 # Random generation, monotonic deadline, released by panel, parked, English.
 _RECORD = struct.Struct('<16sd???')
+
+
+def take_request(folder, pid, created, progress):
+    """An external check may shorten the wait only for the same stalled session."""
+    path = Path(folder) / 'watch_request.json'
+    try:
+        if not path.is_file() or path.stat().st_size > 1024:
+            return False
+        request = json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(request, dict) or (request.get('panel_pid'), request.get('panel_created')) != (pid, created):
+            return False
+        path.unlink(missing_ok=True)
+        now = wall_clock()
+        return (request.get('verified_progress_epoch') == progress and progress > 0
+                and now - progress >= 300 and 0 <= now - request['requested_at'] <= 60)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def channel():
@@ -48,12 +67,14 @@ class Guard:
         self.worker = None
         self.deadline = 0
         self.last_verified = ''
+        self.progress_epoch = 0.
         self.riichi_left = {}
         self.retry_at = 0
 
     def arm(self, target, room, mode, cpu, background, english):
         self.cancel()
         self.deadline = time.monotonic() + TIMEOUT
+        self.progress_epoch = wall_clock()
         self.background, self.english = background, english
         self.args = (os.getpid(), psutil.Process().create_time(), *(target or (0, 0, 0)),
                      'bronze' if room == '铜之间' else 'silver',
@@ -83,6 +104,7 @@ class Guard:
                 self.riichi_left[key] = board.left
                 if low is not None:
                     self.deadline = time.monotonic() + TIMEOUT
+                    self.progress_epoch = wall_clock()
                     self._publish()
 
     def poll(self, verified, background, english):
@@ -92,6 +114,7 @@ class Guard:
         if verified and verified != self.last_verified:
             self.last_verified = verified
             self.deadline = now + TIMEOUT
+            self.progress_epoch = wall_clock()
         self.background, self.english = background, english
         self._publish()
         if not self.worker or self.worker.poll() is not None:

@@ -125,6 +125,12 @@ class Window(QWidget):
     def __init__(self,cpu=False,folder=None,guard=None):
         super().__init__();self.setWindowTitle(ui('雀魂读牌台  ·  RiichiDesk'));self.setWindowIcon(icon())
         self.guard=guard
+        import psutil
+        self.panel_created=psutil.Process().create_time()
+        from watch_check import logon_id
+        self.logon_id=logon_id()
+        self.heartbeat_epoch=0
+        self.next_watch_check=0.
         self.restarting=False
         self.resume_background=False
         self.writer=Writer(folder);self.reader=Reader(cpu);self.reader.result.connect(self.on_result)
@@ -327,7 +333,7 @@ class Window(QWidget):
     def check_guard(self):
         g=self.guard
         if not g:return False
-        from stall_guard import STOP_KEY
+        from stall_guard import STOP_KEY,take_request
         if g.worker and g.worker.poll()==STOP_KEY:
             self.transition('实时')
             return True
@@ -336,8 +342,18 @@ class Window(QWidget):
             if g.token:g.cancel()
             return False
         if not (session or self.start_when_ready):return False
+        if session and session.lobby.room=='铜之间' and session.room_switch.switched:
+            selected=self.room.findData('铜之间 · '+session.lobby.mode)
+            if selected>=0 and self.room.currentIndex()!=selected:
+                self.room.setCurrentIndex(selected)
+                self.arm_guard(session.target)
         if not g.token:self.arm_guard(session.target if session else None)
         verified=session.log.last_verified if session and session.log else ''
+        if time.monotonic()>=self.next_watch_check:
+            self.next_watch_check=time.monotonic()+1.
+            if (take_request(self.writer.folder,os.getpid(),self.panel_created,g.progress_epoch)
+                    and verified==g.last_verified and g.worker and g.worker.poll() is None):
+                g.deadline=time.monotonic()
         if not g.poll(verified,g.background,is_en()):return False
         from table_link import table_id
         target=session.target if session else None
@@ -404,10 +420,25 @@ class Window(QWidget):
                    status=session.status if session else self.stop_reason or '已关闭',last=session.last_feedback if session else '')
         if self.guard:
             active=bool(self.guard.token and self.guard.worker and self.guard.worker.poll() is None)
+            now=int(time.time())
+            if not 0<=now-self.heartbeat_epoch<15:self.heartbeat_epoch=now
+            allowed=bool(self.guard.token and not self.closing and not self.restarting
+                         and (self.start_when_ready or (session and not session.stopped.is_set()
+                             and not session.finish_after.is_set() and not session.finished.is_set())))
+            if self.start_when_ready and not session:
+                state['room'],state['mode']=self.room.currentData().split(' · ')
+            state.update(panel_pid=os.getpid(),panel_created=self.panel_created,logon_id=self.logon_id,
+                         heartbeat_epoch=self.heartbeat_epoch,verified_progress_epoch=self.guard.progress_epoch,
+                         watchdog_pid=int(self.guard.worker.pid) if active and isinstance(self.guard.worker.pid,int) else 0,
+                         background=bool(getattr(self.guard,'background',False)),cpu=bool(self.reader.cpu),
+                         language='en' if is_en() else 'zh',target=session.target if session else None,
+                         restarting=self.restarting,resume_allowed=allowed)
             state.update(watchdog=active,watchdog_waiting=self.start_when_ready,
                          watchdog_deadline=self.guard_time() if active else None)
         if session:
             state.update(room=session.lobby.room,seen_title=session.lobby.seen_title,
+                         bronze_fallback=session.room_switch.switched,menu_step=session.menu_step,
+                         menu_sent_at=session.menu_sent_at,menu_attempt=session.menu_attempt,
                          room_mismatch=bool(session.lobby.mismatch),room_verified=session.lobby.confirmed,
                          last_board_change=self._last_board_change,last_action_change=self._last_action,
                          last_verified_discard=session.log.last_verified if session.log else '',

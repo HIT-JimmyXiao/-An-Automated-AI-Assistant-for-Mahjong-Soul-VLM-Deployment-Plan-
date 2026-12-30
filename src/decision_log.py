@@ -158,6 +158,13 @@ class DecisionLog:
             Path(tmp.name).unlink(missing_ok=True)
             raise
 
+    def menu(self,label,room,attempt):
+        """Record a menu dispatch separately from tile and prompt receipts."""
+        try:
+            self._append(dict(event='menu',time=_now(),label=label,room=room,attempt=int(attempt)))
+        except (OSError,ValueError,TypeError):
+            pass
+
     def sent(self, b, report, label, point, attempt, *, slot=None):
         """Record a successful send. attempt is the retry count (first send 0)."""
         prior, self._pending = self._pending, None
