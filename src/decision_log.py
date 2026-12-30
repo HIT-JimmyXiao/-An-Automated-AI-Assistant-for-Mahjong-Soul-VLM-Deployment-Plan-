@@ -98,19 +98,26 @@ def _observed_tile(before, current):
 
 
 class DecisionLog:
-    """Keep the most recent 200 JSONL events when the file reaches 220 rows.
+    """Trim the local history when it exceeds the configured size by 10%.
 
     The caller has a single outstanding receipt. A retry supersedes its old
     pending ID. A change of screen alone never proves a specific discard.
     Both methods are best-effort and do not propagate logging failures.
     """
-    def __init__(self, folder=None):
+    def __init__(self, folder=None, *, keep=200):
         root = Path(folder) if folder is not None else LIVE
         self.path = root / '自动决策.jsonl'
         self._size = None
         self._lines = 0
         self._pending = None
+        self._keep = max(20,int(keep))
+        self._blocks = {}
         self.last_verified = ''
+
+    def blocked(self, code):
+        """Count retry vetoes without saving frame contents or exception text."""
+        if self._pending and code in ('hand','panel','turn','slot','river','stale','animation','prompt'):
+            self._blocks[code] = self._blocks.get(code,0)+1
 
     def _append(self, row):
         data = (json.dumps(row, ensure_ascii=False, separators=(',', ':'),
@@ -128,7 +135,7 @@ class DecisionLog:
                 stream.write(data)
                 self._size = stream.tell()
                 self._lines += 1
-            if self._lines >= 220:
+            if self._lines >= self._keep+self._keep//10:
                 try:
                     self._compact()
                 except OSError:
@@ -137,7 +144,7 @@ class DecisionLog:
 
     def _compact(self):
         with self.path.open('rb') as src:
-            tail = deque(src, maxlen=200)
+            tail = deque(src, maxlen=self._keep)
         # Closing both handles before the replace also works on Windows.
         tmp = NamedTemporaryFile(mode='wb', dir=self.path.parent, prefix='.decision-', delete=False)
         try:
@@ -151,9 +158,10 @@ class DecisionLog:
             Path(tmp.name).unlink(missing_ok=True)
             raise
 
-    def sent(self, b, report, label, point, attempt):
+    def sent(self, b, report, label, point, attempt, *, slot=None):
         """Record a successful send. attempt is the retry count (first send 0)."""
-        self._pending = None
+        prior, self._pending = self._pending, None
+        blocks, self._blocks = self._blocks, {}
         try:
             report = report or {}
             state = _snapshot(b)
@@ -166,6 +174,11 @@ class DecisionLog:
                        target=target, best=best.get('label') or ('自摸' if report.get('win') else None),
                        options=options, search=_fields(report.get('search') or {}, _SEARCH),
                        timing=_fields(report.get('timing') or {}, _TIMING))
+            if (label.startswith(('切','立直切')) and state and isinstance(slot,Integral)
+                    and 0<=slot<len(state['hand']) and state['hand'][slot]==target):
+                row['slot']=int(slot)
+            if prior and blocks:
+                row['prior_id'],row['prior_blocks']=prior[0],blocks
             self._append(row)
             self._pending = (ident, label, target, _baseline(b, state))
             return ident
@@ -178,6 +191,7 @@ class DecisionLog:
         if pending is None or label != pending[1]:
             return None
         self._pending = None
+        blocks, self._blocks = self._blocks, {}
         try:
             ident, _, target, before = pending
             discard = _observed_tile(before, current)
@@ -187,6 +201,7 @@ class DecisionLog:
             if match is True:self.last_verified=timestamp
             row = dict(event='observed', id=ident, time=timestamp, label=label,
                        target=target, discard=discard, matches=match, status=status)
+            if blocks:row['blocks']=blocks
             if label.startswith('立直'):
                 # A matching tile alone cannot prove the declaration took.
                 row['riichi_visible'] = bool(current.riichi[0]) if discard else None

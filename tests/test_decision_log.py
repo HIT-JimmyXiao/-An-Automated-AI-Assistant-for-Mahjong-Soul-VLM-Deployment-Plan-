@@ -133,6 +133,22 @@ class LogTests(unittest.TestCase):
         self.assertIs(observed['matches'], False)
         self.assertEqual(observed['status'], '不一致')
 
+    def test_slot_zero_bounded_veto_codes_and_larger_history(self):
+        log=DecisionLog(self.folder,keep=4096)
+        first=log.sent(self.b,self.report,'切1万',(404,1267),0,slot=0)
+        for code in ('river','panel','panel','unwanted'):log.blocked(code)
+        log.sent(self.b,self.report,'切1万',(404,1206),1,slot=0)
+        log.blocked('animation')
+        log.observed('切1万',self.updated())
+        sent,retry,receipt=self.rows()
+        self.assertEqual((sent['slot'],retry['slot']),(0,0))
+        self.assertEqual(retry['prior_id'],first)
+        self.assertEqual(retry['prior_blocks'],{'river':1,'panel':2})
+        self.assertEqual(receipt['blocks'],{'animation':1})
+        for _ in range(220):log.sent(None,None,'跳过',(400,50),0)
+        self.assertEqual(len(self.rows()),223)
+        self.assertNotIn('unwanted',self.path.read_text('utf8'))
+
     def test_red_five_compared_as_distinct_tile(self):
         self.b.hand[-1] = '0m'
         self.send('切赤5万')

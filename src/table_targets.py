@@ -293,6 +293,27 @@ def _wait_panel(src):
     return (1280-half, 720+upper[0], 1280+half, 720+lower[-1])
 
 
+def _selected_slot(before, b, index, height):
+    """A hover can move from a different face to the intended discard."""
+    old, new = before._hand_points, b._hand_points
+    if len(old) != len(new) or len(new) != len(b.hand) or len(new) < 2:
+        return False
+    if any(abs(x-px) > .012*height for (x,_),(px,_) in zip(old,new)):
+        return False
+    baseline = float(np.median([y for _,y in old])) if len(old)>2 else max(y for _,y in old)
+    def raised(row):
+        slots = []
+        for i,(_,y) in enumerate(row):
+            lift = (baseline-y)/height
+            if .024 < lift < .06:
+                slots.append(i)
+            elif abs(lift) > .012:
+                return None
+        return slots
+    prior = raised(old)
+    return prior is not None and len(prior) <= 1 and raised(new) == [index]
+
+
 def _covered_wait(src, before, b, index):
     """Only the selected tenpai tile can explain a missing river under the HUD."""
     from melds import own_river_size
@@ -300,20 +321,17 @@ def _covered_wait(src, before, b, index):
     fresh = getattr(b, '_river_slots', ())
     if (not old or not 6 <= len(fresh) < len(old)
             or before._client_size != b._client_size
-            or before.hand != b.hand or before.rivers[1:] != b.rivers[1:]
+            or before.hand != b.hand
+            or any(list(map(INDEX.get,r)) != list(map(INDEX.get,s))
+                   for r,s in zip(before.rivers[1:],b.rivers[1:]))
             or before.indicators != b.indicators or before.melds != b.melds
-            or before.riichi != b.riichi or before.banned or b.incoming >= 0
+            or before.riichi != b.riichi or INDEX[b.hand[index]] in before.banned or b.incoming >= 0
             or len(old) != own_river_size(b)
             or [t for _,_,t in old] != before.rivers[0]
             or [t for _,_,t in fresh] != b.rivers[0]):
         return False
-    x,y = b._hand_points[index]
-    h = src.shape[0]
     if (b.hand[index] in b.hand[index+1:]
-            or abs(x-before._hand_points[index][0]) > .02*h
-            or not .024*h < before._hand_points[index][1]-y < .06*h
-            or any(abs(py-before._hand_points[i][1]) > .015*h
-                   for i,(_,py) in enumerate(b._hand_points) if i != index)
+            or not _selected_slot(before,b,index,src.shape[0])
             or waits(tuple(counts(b.hand[:index]+b.hand[index+1:])))[0] != 0):
         return False
     panel = _wait_panel(src)
@@ -331,25 +349,37 @@ def _covered_wait(src, before, b, index):
     return j == len(fresh)
 
 
-def verify_discard(src,key,point,model,before=None):
+def verify_discard(src,key,point,model,before=None,*,post_call=None,blocked=None):
     """Re-read the exact live hand and turn before a repeated discard."""
     from vision import WaitForTable
     from engine import title
+    def reject(reason):
+        if blocked:blocked(reason)
+        return False
     try:
-        b=model.read(src,web=True)
+        b=(model.read(src,web=True,post_call=post_call) if post_call is not None
+           else model.read(src,web=True))
     except WaitForTable:
-        return False
-    if (not b._own_turn or b._prompt or b._raw_buttons or b.warnings or b.check()
-            or not b._hand_points or len(b.hand)%3!=2 or b.missing or b.riichi[0]
+        return reject('animation')
+    if b._prompt or b._raw_buttons:return reject('prompt')
+    if not b._own_turn or b.riichi[0]:return reject('turn')
+    if (b.warnings or b.check()
+            or not b._hand_points or len(b.hand)%3!=2 or b.missing
             or (b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand))!=key[:6]):
-        return False
+        return reject('hand')
     slots=[i for i,p in enumerate(b._hand_points)
            if max(abs(x-y) for x,y in zip(point,p))<=12]
-    if len(slots)!=1 or '切'+title(b.hand[slots[0]])!=key[-1]:
-        return False
-    return (tuple(b.rivers[0])==key[7][0] or
-            (before is not None and tuple(before.rivers[0])==key[7][0]
-             and _covered_wait(src,before,b,slots[0])))
+    if (len(slots)!=1 or '切'+title(b.hand[slots[0]])!=key[-1]
+            or INDEX[b.hand[slots[0]]] in b.banned or slots[0] in getattr(b,'_blocked_slots',())):
+        return reject('slot')
+    if post_call is not None and (b.hand!=post_call.hand or b.banned!=post_call.banned
+            or INDEX[b.hand[slots[0]]] in post_call.banned):
+        return reject('hand')
+    if tuple(b.rivers[0])==key[7][0]:return True
+    if before is not None and tuple(before.rivers[0])==key[7][0]:
+        if _covered_wait(src,before,b,slots[0]):return True
+        if len(b.rivers[0])<len(before.rivers[0]):return reject('panel')
+    return reject('river')
 
 
 def verify_riichi_button(src, key, point, model):

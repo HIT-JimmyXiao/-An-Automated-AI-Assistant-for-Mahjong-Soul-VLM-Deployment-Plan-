@@ -14,8 +14,8 @@ import cv2
 import recovery
 import idle_notice
 from table_link import table_id,send_local
-from engine import title
-from actions import abort_choice
+from engine import title, INDEX
+from actions import abort_choice, reactions
 from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION
 
 AFTER_SKIP_SECONDS = .80
@@ -55,6 +55,26 @@ def retry_point(point,attempt,height):
     dx,dy=((-1,1),(1,1),(0,-1),(0,0))[(attempt-2)%4]
     step=max(2,round(height*.007))
     return point[0]+dx*step,point[1]+dy*step
+
+
+def _same_cut(last,key):
+    """Only opponent red-five shading may fluctuate within one discard."""
+    return bool(last and len(last)==len(key)==11 and last[:7]==key[:7]
+                and last[8:10]==key[8:10] and not key[9]
+                and key[-1].startswith('切') and last[-1].startswith('切')
+                and last[7][0]==key[7][0]
+                and all(tuple(map(INDEX.get,r))==tuple(map(INDEX.get,s))
+                        for r,s in zip(last[7][1:],key[7][1:])))
+
+
+def _post_call(b,label):
+    """Only carry a unique legal call which actually leaves blocked tiles."""
+    if b.incoming<1 or not label.startswith(('吃','碰')):
+        return None
+    choices=[c for op,c,_,_ in reactions(b) if op==label[0]]
+    if len(choices)==1 and any(INDEX[t] in choices[0].banned for t in choices[0].hand):
+        return choices[0]
+    return None
 
 
 def _shorter_self_river(last,key):
@@ -138,7 +158,8 @@ def plan(b,report):
                 return c['label'],buttons['杠'],None
         elif op=='切牌':
             if '跳过' in buttons:return '跳过操作提示',buttons['跳过'],None
-            indexes=[i for i,t in enumerate(b.hand) if t==c['discard']]
+            indexes=[i for i,t in enumerate(b.hand) if t==c['discard']
+                     and INDEX[t] not in b.banned and i not in getattr(b,'_blocked_slots',())]
             if indexes:return c['label'],points[indexes[-1]],None
     return '等待明确的操作',None,None
 
@@ -167,6 +188,8 @@ class Session:
         self.count=self.confirmations=0
         self.awaiting=None
         self._discard_board=None
+        self.post_call=None
+        self.call_until=0.
         self.last_feedback=''
         self.unreadable=None
         self.skip_visible=False
@@ -191,6 +214,7 @@ class Session:
         # The hand and prompt behind a modal are obsolete, even if the OCR
         # cannot identify its wording. Never dismiss an unknown dialog.
         self.pair=self.pending=self.unreadable=None
+        self.post_call=None
         self.skip_visible=False
         self._end_candidate=None
         self.lobby.reset_candidate()
@@ -294,7 +318,7 @@ class Session:
         if eligible and seen==river:
             self.log.observed(label,current)
             self.river_check=None
-        elif flush or now>=deadline:
+        elif flush or (now>=deadline and not (eligible and seen is None and now<deadline+1.5)):
             self.log.observed(label,None)
             self.river_check=None
         else:
@@ -324,7 +348,9 @@ class Session:
             self._discard_board=None
             if self.log:
                 if hand and label.startswith(('切','立直')):
-                    self.river_check=(label,rivers,monotonic()+2.6,None)
+                    # The declaration animation can outlast an ordinary cut.
+                    timeout=5. if label.startswith('立直') else 2.6
+                    self.river_check=(label,rivers,monotonic()+timeout,None)
                     self.check_discard(current)
                 else:self.log.observed(label,current)
         elif monotonic()-sent>2.6:
@@ -374,6 +400,26 @@ class Session:
             self.finished.set()
             return True
 
+    def _record(self,grab,board,report,label):
+        if not self.log:return
+        args=(board,report,label,self.last_point,self.retries)
+        if not label.startswith(('切','立直切')):
+            self.log.sent(*args)
+            return
+        x=self.last_point[0]-getattr(grab,'offset',(0,0))[0]
+        slots=[i for i,(px,_) in enumerate(getattr(board,'_hand_points',()))
+               if abs(px-x)<=max(3,grab.rect[3]*.02)]
+        self.log.sent(*args,slot=slots[0] if len(slots)==1 else None)
+
+    def blocked(self,reason):
+        if self.log and (self.awaiting or self.post_call is not None):
+            self.log.blocked(reason)
+
+    def call_context(self):
+        if self.post_call is not None and (self.stopped.is_set() or monotonic()>self.call_until):
+            self.post_call=None
+        return self.post_call
+
     def bind(self,grab):
         if self.stopped.is_set():return False
         ident=client_id(grab)
@@ -389,6 +435,7 @@ class Session:
             if self.geometry is not None:
                 self.pair=self.unreadable=self.pending=None
                 self._discard_board=None
+                self.post_call=None
             self.geometry=geometry
         return True
 
@@ -489,10 +536,11 @@ class Session:
                     or max(abs(x-y) for x,y in zip(point,dest))>12):
                 self.status='跳过提示已变化，重新识别'
                 return False
-            elif repeat and label.startswith('切') and model is not None:
+            elif label.startswith('切') and (repeat or self.call_context() is not None) and model is not None:
                 from table_targets import verify_discard
                 before=self._discard_board if self.awaiting and self.last==key else None
-                if not verify_discard(current,key,point,model,before) or monotonic()-now>1.:
+                if not verify_discard(current,key,point,model,before,post_call=self.call_context(),blocked=self.blocked) or monotonic()-now>1.:
+                    if monotonic()-now>1.:self.blocked('stale')
                     self.pair=None
                     self.status='手牌或轮次变化，取消重试'
                     return False
@@ -589,7 +637,7 @@ class Session:
         key=intent.key if stage=='立直' else ('立直选牌',intent.key)
         label=intent.key[-1] if stage=='立直' else '立直切'+title(intent.discard)
         if self.send(grab,img,point,label,key,model) and self.log:
-            self.log.sent(intent.board,intent.report,label,self.last_point,self.retries)
+            self._record(grab,intent.board,intent.report,label)
         return True
 
     def table(self,grab,img,b,report,model=None,*,prime=False):
@@ -599,7 +647,19 @@ class Session:
         now=monotonic()
         if not self.bind(grab):return
         if b.kyoku and b.left>=0 and b.indicators:self.last_board_at=now
+        expected=self.call_context()
+        if expected is not None:
+            if (b.kyoku and (b.round,b.kyoku,b.seat,b.honba,b.left)!=
+                    (expected.round,expected.kyoku,expected.seat,expected.honba,expected.left)
+                    or len(b.rivers[0])>len(expected.rivers[0])):
+                self.post_call=None
+            elif b._own_turn and (b.hand!=expected.hand or b.banned!=expected.banned):
+                self.blocked('hand')
+                self.pair=None
+                self.status='等待读清手牌、风位与余牌'
+                return
         if getattr(b,'_river_recheck',False):
+            self.blocked('river')
             self.pair=None
             self.status='等待复核 · 自家牌河'
             return
@@ -622,6 +682,8 @@ class Session:
         self.unreadable=None
         key=(b.round,b.kyoku,b.seat,b.honba,b.left,tuple(b.hand),b.incoming,tuple(map(tuple,b.rivers)),
              tuple(b.riichi),tuple(sorted(b._buttons)),label)
+        if self.awaiting and self.last!=key and _same_cut(self.last,key):
+            key=self.last[:-1]+(label,)
         repaired=_shorter_self_river(self.last,key)
         if repaired:
             from melds import own_river_size
@@ -636,7 +698,8 @@ class Session:
                 and self.awaiting[0]==self.last[-1] and self.awaiting[0].startswith('切')
                 and label!=self.last[-1]):
             requested=next((c for c in report['options'] if c['action']=='切牌'
-                            and c['label']==self.last[-1] and c['discard'] in b.hand),None)
+                            and c['label']==self.last[-1] and c['discard'] in b.hand
+                            and INDEX[c['discard']] not in b.banned),None)
             if requested:
                 slot=max(i for i,t in enumerate(b.hand) if t==requested['discard'])
                 label,point=requested['label'],b._hand_points[slot]
@@ -651,11 +714,15 @@ class Session:
         # The raised tile may show a wait preview covering the river until
         # the second press. Retain the unoccluded evidence for this turn only.
         before=self._discard_board if self.awaiting and self.last==key else None
+        call=_post_call(b,label)
         if self.send(grab,img,point,label,key,model,riichi=intent):
+            if call is not None:
+                self.post_call=call
+                self.call_until=self.last_at+30.
             self._discard_board=None
             if label.startswith('切') and len(b.rivers[0])>6 and getattr(b,'_river_slots',()):
                 self._discard_board=before if before is not None else deepcopy(b)
-            if self.log:self.log.sent(self._discard_board or b,report,label,self.last_point,self.retries)
+            self._record(grab,self._discard_board or b,report,label)
 
     def menu(self,grab,img):
         with self._menu_gate:

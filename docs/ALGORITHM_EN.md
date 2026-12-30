@@ -44,6 +44,14 @@ On the player's ordinary discard turn with no action prompt, the visible rivers 
 
 The first tap may only raise a tile. If discarding it would leave the hand in tenpai, a wait preview can cover the third row of discards. The reader compares the original river positions with every visible discard and checks the wall count. It can retry through this preview only if the same tile remains raised, every missing position lies under the panel and the rest of the table and turn still match. Confirmation still requires a new discard in two successive frames. See the [wait preview tests](../tests/test_wait_retry.py).
 
+When the intended tile rises, the previously hovered tile may drop back into place. The reader compares the row height and horizontal positions and requires the target to be the only raised tile. A red-five classification change in an opponent's river preserves the retry count. Red and regular fives in the player's own hand and river remain distinct. After a unique chi or pon, the reader can recover dimmed kuikae tiles only by classifying their faces and matching the expected hand, rivers, meld and turn. These slots remain ineligible for clicks.
+
+### Checking actual discards
+
+The desktop app keeps about 4,096 local decision events. Run `python src/discard_audit.py live/自动决策.jsonl` to group repeated clicks on the same turn. Use `--left` for leftmost tiles, `--issues` for mismatches, unresolved cuts and missing post-call clicks, or `--csv filename` to create a report. New records use a zero-based `slot`. For older records the tool infers the first slot only when that tile is unique in the hand and the coordinates agree.
+
+Direct receipts require two matching river observations. Later corroboration requires the tile removed from the hand to match the river extension. Elapsed time runs to the confirming observation, which can be a later turn. The evidence identifies the discarded tile but cannot distinguish automation, manual intervention and client timeouts.
+
 ## 3. Inventory and legal actions
 
 [engine.py](../src/engine.py) encodes shape as 34 counts. A red five and a regular five share a shape index. For face $i$, let $H_i,R_i,M_i,I_i$ count its copies in the player's hand, all rivers, all fixed groups and the indicators. The unseen count and total pool size are

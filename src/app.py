@@ -299,7 +299,7 @@ class Window(QWidget):
         from decision_log import DecisionLog
         self.style_box.setCurrentIndex(0);self.wind.setCurrentIndex(0)
         room,mode=self.room.currentData().split(' · ')
-        session=Session(mode,DecisionLog(self.writer.folder),room=room)
+        session=Session(mode,DecisionLog(self.writer.folder,keep=4096),room=room)
         session.target=ident
         if finish_after:session.set_finish_after(True)
         self.transition('实时',auto=session)

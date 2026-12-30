@@ -6,7 +6,7 @@ import numpy as np
 import cv2
 from engine import Board,valid_group,INDEX,PLAYERS,compact,counts
 from melds import Tracker,read_melds,find_prompt,reconcile_public
-from table_targets import attach
+from table_targets import attach,own_turn
 
 from paths import ROOT, MODEL, cuda_dirs
 cv2.setNumThreads(2)
@@ -294,6 +294,51 @@ def regions(a,edge):
         if area is not None:regs.append((area,order,(x,y,w,h),rot,side))
     return regs
 
+def _dim_after_call(a,b,regs,expected):
+    """Look for dark, unplayable faces only in a pending chi/pon hand.
+
+    Do not infer faces from a gap. Each missing slot must have its own
+    connected face, and its pixels go through the ordinary classifier.
+    """
+    if (expected is None or not expected.banned or expected.missing
+            or not expected.melds[0] or expected.check() or expected.riichi[0]
+            or b.warnings or not b.kyoku or b.left<0 or not own_turn(a)
+            or (b.round,b.kyoku,b.honba,b.seat,b.left)!=
+               (expected.round,expected.kyoku,expected.honba,expected.seat,expected.left)):
+        return []
+    bright=[v[1] for v in regs if v[0]=='hand']
+    blocked={i for i,t in enumerate(expected.hand) if INDEX[t] in expected.banned}
+    if not bright or len(bright)+len(blocked)!=len(expected.hand) or not blocked:
+        return []
+    band=a[1150:1369]
+    low=band.min(axis=2);high=band.max(axis=2)
+    mask=((low>=100)&(high<173)&(high-low<27)).astype(np.uint8)
+    dim=[]
+    for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:].tolist():
+        cx=x+w/2
+        if (94<=w<=132 and 143<=h<=197 and y<=48 and n>=.40*w*h
+                and 165<cx<2330 and all(abs(cx-p)>90 for p in bright)):
+            dim.append(('hand',cx,(x,y+1150,w,h),0,False))
+    centers=sorted(bright+[v[1] for v in dim])
+    if (len(centers)!=len(expected.hand)
+            or any(not 105<=q-p<=137 for p,q in zip(centers,centers[1:]))
+            or {centers.index(v[1]) for v in dim}!=blocked):
+        return []
+    return dim
+
+
+def _post_call_matches(b,expected):
+    # Called tiles may be sideways and groups are displayed right to left.
+    def groups(board):
+        return sorted(sorted(g) for g in board.melds[0])
+    return (not b.missing and not b.warnings and not b.check()
+            and not b._raw_buttons and not b.riichi[0] and not b._loose[0]
+            and b.hand==expected.hand and groups(b)==groups(expected)
+            and b.indicators==expected.indicators and b.rivers==expected.rivers
+            and (b.round,b.kyoku,b.honba,b.seat,b.left)==
+                (expected.round,expected.kyoku,expected.honba,expected.seat,expected.left))
+
+
 def map_label(x):
     if x[0].isdigit():return x[0]+dict(n='m',p='p',b='s')[x[1]]
     return dict(ew='1z',sw='2z',ww='3z',nw='4z',wd='5z',gd='6z',rd='7z')[x]
@@ -381,12 +426,14 @@ class Model:
         self.cache=self.cache[:156]
         while len(self._exact)>192:self._exact.pop(next(iter(self._exact)))
         return result
-    def read(self,src,web=False):
+    def read(self,src,web=False,*,post_call=None):
         a,edge=normalized(src)
         # Web client letterboxes the 16:9 HUD while the camera remains centered.
         hud=max(edge,63) if web else edge
         b=Board();b._visual=True;read_center(a,b);read_counters(a,hud,b)
         regs=regions(a,hud)
+        dim=_dim_after_call(a,b,regs,post_call)
+        regs.extend(dim)
         n_hand=sum(v[0]=='hand' for v in regs)
         if not n_hand:raise WaitForTable('未看到手牌 · 等待发牌或动画结束')
         if n_hand%3==0 or n_hand>14 or (b.left>=69 and n_hand<13 and not any(v[0]=='m0' for v in regs)):
@@ -394,6 +441,9 @@ class Model:
         patches=[]
         for area,order,(x,y,w,h),rot,side in regs:
             crop=a[y:y+h,x:x+w]
+            if dim and len(patches)>=len(regs)-len(dim):
+                # Normalize only the dark crop, including red-five ink.
+                crop=cv2.convertScaleAbs(crop,alpha=223/max(80,np.percentile(crop,80)))
             patches.append(cv2.rotate(crop,{-1:cv2.ROTATE_90_CLOCKWISE,1:cv2.ROTATE_90_COUNTERCLOCKWISE,2:cv2.ROTATE_180}[rot]) if rot else crop)
         results=self.predict(patches)
         # Retry doubtful tiles with a different orientation; a low model score
@@ -432,6 +482,11 @@ class Model:
             if (not b.indicators and b.left>=68) or any(gap>188 for gap in gaps) or not (b._loose[0] or b.melds[0] or any(r[0]=='m0' for r in regs) or (len(b.hand)<=11 and hand_boxes and abs(hand_boxes[0]-346-edge)<75 and b.indicators and 0<=b.left<68)):
                 b.warnings.append('手牌有遮挡，等待动画结束')
         find_prompt(a,b,regs)
+        if post_call is not None and post_call.banned and _post_call_matches(b,post_call):
+            b.banned=list(post_call.banned)
+            b._blocked_slots=frozenset(i for i,t in enumerate(b.hand) if INDEX[t] in b.banned)
+        elif dim:
+            raise WaitForTable('手牌未稳定 · 等待发牌或动画结束')
         if b.check():reconcile_public(b)
         kan=sum(len(g)==4 for p in b.melds for g in p)
         if b.left>=0:
@@ -444,4 +499,6 @@ class Model:
             if item in ('场风待校对','自风待校对'):
                 b.notes.append(item);b.warnings.remove(item)
         attach(src,a,edge,b,self.details)
+        if dim and not b._hand_points:
+            raise WaitForTable('手牌未稳定 · 等待发牌或动画结束')
         return b

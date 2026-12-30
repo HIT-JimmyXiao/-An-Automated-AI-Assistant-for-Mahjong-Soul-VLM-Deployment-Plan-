@@ -120,10 +120,14 @@ class Reader(QThread):
                         self.event.wait(.15);continue
                     try:
                         read_start=time.monotonic()
-                        b=model.read(img,web=active and getattr(grab,'web',False))
+                        post=auto.call_context() if auto else None
+                        web=active and getattr(grab,'web',False)
+                        b=model.read(img,web=web,post_call=post) if post is not None else model.read(img,web=web)
                         read_ms=(time.monotonic()-read_start)*1000
                     except WaitForTable:
-                        if auto:auto.menu(grab,img)
+                        if auto:
+                            auto.blocked('animation')
+                            auto.menu(grab,img)
                         raise
                     if tag!=self.task[0] or self.ending:continue
                     if self.wind>=0:
