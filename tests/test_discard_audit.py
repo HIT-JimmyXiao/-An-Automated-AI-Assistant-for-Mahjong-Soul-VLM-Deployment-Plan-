@@ -22,6 +22,51 @@ def receipt(e, discard=None):
 
 
 class DiscardAudit(TestCase):
+    def test_alternating_targets_and_red_river_flicker_are_one_turn(self):
+        events = [cut(i, river='0p' if i % 2 == 0 else '5p',
+                      target='1m' if i % 2 == 0 else '2m') for i in range(13)]
+        events.append(receipt(events[-1], '1m'))
+        row, = audit(events)
+        self.assertEqual((row['attempts'], row['target_switches'], row['slot']), (13, 12, 0))
+        self.assertEqual((row['status'], row['target'], row['discard']), ('confirmed', '1m', '1m'))
+        with patch('discard_audit.load', return_value=events), \
+             patch('sys.stdout', new_callable=io.StringIO) as out, \
+             patch('sys.argv', ['discard_audit.py', 'sample', '--issues', '--left']):
+            main()
+        self.assertIn('target_switches', out.getvalue())
+        self.assertIn('confirmed', out.getvalue())
+
+    def test_receipt_follows_last_click_but_status_compares_first_target(self):
+        a, b = cut(1), cut(2, target='2m')
+        for tile, status in [('2m', 'mismatch'), ('1m', 'confirmed'), ('3m', 'mismatch')]:
+            row, = audit([a, b, receipt(b, tile)])
+            self.assertEqual((row['target'], row['last_target'], row['target_switches']),
+                             ('1m', '2m', 1))
+            self.assertEqual((row['discard'], row['status']), (tile, status))
+        for stale in [receipt(a, '1m'), dict(receipt(b, '2m'), target='1m'),
+                      dict(receipt(b, '1m'), matches=True)]:
+            row, = audit([a, b, stale])
+            self.assertEqual(row['status'], 'unknown')
+        self.assertEqual(len(audit([a, receipt(a, '1m'), b])), 2)
+
+    def test_target_switch_requires_same_position_and_exact_hand(self):
+        a, b = cut(1, river='0m'), cut(2, river='5m', target='2m')
+        for field, value in [('kyoku', 3), ('left', 39), ('hand', '1m 2m 3m 4m 0m 6m 7m 8m'.split()),
+                             ('indicators', ['1s']), ('melds', [[], [], [], [['1s']*3]]),
+                             ('rivers', [['5s'], [], [], []]), ('rivers', [['5m'], [], ['1s'], []])]:
+            other = dict(b, board=dict(b['board'], **{field: value}))
+            self.assertEqual(len(audit([a, other])), 2, field)
+        self.assertEqual(len(audit([a, dict(b, label='立直切2m')])), 2)
+        self.assertEqual(len(audit([a, {}, b])), 2)
+
+    def test_red_flicker_only_allowed_on_existing_river_faces(self):
+        a = cut(1, river='0p', target='5m')
+        b = cut(3, '1m 2m 3m 4m 6m 7m 8m 2s', '5p 5m', 36, '2s')
+        self.assertEqual(audit([a, b])[0]['status'], 'later_match')
+        b['board']['rivers'][0][-1] = '0m'
+        self.assertEqual(audit([a, b])[0]['status'], 'unknown')
+        self.assertEqual(audit([a, receipt(a, '0m')])[0]['status'], 'mismatch')
+
     def test_merge_attempt_counter_reset_and_use_last_id(self):
         a, b = cut(1), cut(2)
         b['point'][1] -= 60

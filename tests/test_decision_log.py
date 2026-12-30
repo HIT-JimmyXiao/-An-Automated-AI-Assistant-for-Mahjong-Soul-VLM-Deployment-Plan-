@@ -149,6 +149,17 @@ class LogTests(unittest.TestCase):
         self.assertEqual(len(self.rows()),223)
         self.assertNotIn('unwanted',self.path.read_text('utf8'))
 
+    def test_hover_can_only_change_the_prefix_of_a_receipt(self):
+        self.b.rivers[0]=['0p']
+        self.b.hand[-1]='0m'
+        self.send('切赤5万')
+        after=self.updated('0m')
+        after.rivers[0]=['5p','5m']
+        self.log.observed('切赤5万',after)
+        result=self.rows()[-1]
+        self.assertEqual(result['discard'],'5m')
+        self.assertIs(result['matches'],False)
+
     def test_red_five_compared_as_distinct_tile(self):
         self.b.hand[-1] = '0m'
         self.send('切赤5万')

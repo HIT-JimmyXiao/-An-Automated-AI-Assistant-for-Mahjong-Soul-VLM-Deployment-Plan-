@@ -14,7 +14,7 @@ import cv2
 import recovery
 import idle_notice
 from table_link import table_id,send_local
-from engine import title, INDEX
+from engine import title, INDEX, same_river_faces
 from actions import abort_choice, reactions
 from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION
 
@@ -58,13 +58,12 @@ def retry_point(point,attempt,height):
 
 
 def _same_cut(last,key):
-    """Only opponent red-five shading may fluctuate within one discard."""
+    """A highlight can change the reading of an old five in any river."""
     return bool(last and len(last)==len(key)==11 and last[:7]==key[:7]
                 and last[8:10]==key[8:10] and not key[9]
                 and key[-1].startswith('切') and last[-1].startswith('切')
-                and last[7][0]==key[7][0]
-                and all(tuple(map(INDEX.get,r))==tuple(map(INDEX.get,s))
-                        for r,s in zip(last[7][1:],key[7][1:])))
+                and len(last[7])==len(key[7])==4
+                and all(same_river_faces(r,s) for r,s in zip(last[7],key[7])))
 
 
 def _post_call(b,label):
@@ -311,11 +310,11 @@ class Session:
         label,old,deadline,seen=self.river_check
         now=monotonic()
         river=tuple(current.rivers[0]) if current else ()
-        eligible=(current is not None and len(river)==len(old)+1 and river[:-1]==old
+        eligible=(current is not None and len(river)==len(old)+1 and same_river_faces(old,river[:-1])
                   and not current.warnings and not current.missing and not current.check()
                   and not any('待校对' in note or '自家牌河' in note or '自家第' in note
                               for note in current.notes))
-        if eligible and seen==river:
+        if eligible and seen and seen[-1]==river[-1]:
             self.log.observed(label,current)
             self.river_check=None
         elif flush or (now>=deadline and not (eligible and seen is None and now<deadline+1.5)):
@@ -419,6 +418,21 @@ class Session:
         if self.post_call is not None and (self.stopped.is_set() or monotonic()>self.call_until):
             self.post_call=None
         return self.post_call
+
+    def _raised_retry(self,grab,b,key,point,model):
+        """A raised target plus send()'s independent live read give two frames."""
+        if (model is None or not self.awaiting or self.last!=key or self.retries
+                or not key[-1].startswith('切') or self.awaiting[0]!=key[-1]
+                or not b._own_turn or b.riichi[0] or b.incoming>=0 or b._buttons
+                or getattr(b,'_prompt',False) or getattr(b,'_raw_buttons',{})
+                or len(b.hand)<3 or len(b._hand_points)!=len(b.hand)):
+            return False
+        h=grab.rect[3]
+        x=self.last_point[0]-getattr(grab,'offset',(0,0))[0]
+        if abs(point[0]-x)>.012*h:return False
+        floor=sorted(y for _,y in b._hand_points)[len(b.hand)//2]
+        return (.024*h < floor-point[1] < .06*h and
+                all(p==point or abs(p[1]-floor)<=.012*h for p in b._hand_points))
 
     def bind(self,grab):
         if self.stopped.is_set():return False
@@ -706,8 +720,9 @@ class Session:
                 key=key[:-1]+(label,)
         old=self.pair
         self.pair=(key,point,now)
-        if (prime or not old or key!=old[0] or now-old[2]>2.5
-                or max(abs(x-y) for x,y in zip(old[1],point))>12):
+        raised=not prime and old is None and self._raised_retry(grab,b,key,point,model)
+        if not raised and (prime or not old or key!=old[0] or now-old[2]>2.5
+                           or max(abs(x-y) for x,y in zip(old[1],point))>12):
             self.status='复核 · '+label
             return
         intent=RiichiAttempt(deepcopy(b),discard,key,report,now) if discard else None

@@ -106,6 +106,68 @@ class DispatchTests(TestCase):
         self.assertEqual(self.session.retries,1)
         self.assertEqual(self.post.call_args.args[1],(491,1210))
 
+    def test_own_river_highlight_cannot_switch_target_back_and_forth(self):
+        b=Board(hand=parse('6m12557s2344566z5p'),left=64,kyoku=4,seat=0,
+                indicators=['9m'],rivers=[['0p'],['3z'],['1s','9m'],['1z']])
+        b.melds[2]=[parse('222z')]
+        b._own_turn=True
+        b._raw_buttons=b._buttons={}
+        b._prompt=False
+        b._hand_points=[(404+120*i,1267) for i in range(13)]+[(2005,1267)]
+        five=dict(label='切5筒',action='切牌',discard='5p')
+        south=dict(label='切南',action='切牌',discard='2z')
+        self.steps(b,five,south)
+        b._hand_points[13]=(2005,1207)
+        for i in range(6):
+            self.clock+=.5
+            b.rivers[0]=['5p' if i%2==0 else '0p']
+            self.model.read.return_value=deepcopy(b)
+            self.steps(b,*([south,five] if i%2==0 else [five,south]))
+        self.assertEqual(self.post.call_count,7)
+        self.assertEqual(self.session.retries,6)
+        for click in self.post.call_args_list:
+            self.assertLessEqual(abs(click.args[1][0]-(2005+87)),10)
+        b.hand.pop()
+        b._own_turn=False
+        b.rivers[0]=['5p','5p']
+        self.clock+=.5
+        self.session.receipt(b)
+        b.rivers[0]=['0p','0p']
+        self.session.receipt(b)
+        self.session.log.observed.assert_not_called()
+        b.rivers[0]=['0p','5p']
+        self.session.receipt(b)
+        self.session.log.observed.assert_not_called()
+        b.rivers[0]=['5p','5p']
+        self.session.receipt(b)
+        self.session.log.observed.assert_called_once_with('切5筒',b)
+
+    def test_after_kan_skip_confirm_only_a_verified_raised_west(self):
+        b=Board(hand=parse('12557779s34466z7s'),left=29,kyoku=4,seat=0,indicators=['9m'])
+        b._own_turn=True
+        b._raw_buttons=b._buttons={}
+        b._prompt=False
+        b._hand_points=[(404+120*i,1267) for i in range(13)]+[(2005,1267)]
+        cut=dict(label='切西',action='切牌',discard='3z')
+        self.session.skip_visible=True
+        self.steps(b,cut)
+        self.assertFalse(self.post.called)
+        self.steps(b,cut)
+        self.assertEqual(self.post.call_count,1)
+        b._hand_points[8]=(1364,1207)
+        self.model.read.return_value=deepcopy(b)
+        self.model.read.return_value._own_turn=False
+        self.clock+=.41
+        self.session.table(self.grab,self.img,b,dict(options=[cut]),self.model)
+        self.assertEqual(self.post.call_count,1)
+        self.model.read.assert_called_once()
+        self.model.read.return_value=b
+        self.clock+=.31
+        self.session.table(self.grab,self.img,b,dict(options=[cut]),self.model)
+        self.assertEqual(self.post.call_count,2)
+        self.assertEqual(self.post.call_args.args[1],(1364+87,1207+4))
+        self.assertEqual(self.model.read.call_count,2)
+
     def test_first_clean_river_late_still_needs_two_frames(self):
         b,_=frame(self.img,'5s')
         label='立直切5索'

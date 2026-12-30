@@ -44,13 +44,17 @@ On the player's ordinary discard turn with no action prompt, the visible rivers 
 
 The first tap may only raise a tile. If discarding it would leave the hand in tenpai, a wait preview can cover the third row of discards. The reader compares the original river positions with every visible discard and checks the wall count. It can retry through this preview only if the same tile remains raised, every missing position lies under the panel and the rest of the table and turn still match. Confirmation still requires a new discard in two successive frames. See the [wait preview tests](../tests/test_wait_retry.py).
 
-When the intended tile rises, the previously hovered tile may drop back into place. The reader compares the row height and horizontal positions and requires the target to be the only raised tile. A red-five classification change in an opponent's river preserves the retry count. Red and regular fives in the player's own hand and river remain distinct. After a unique chi or pon, the reader can recover dimmed kuikae tiles only by classifying their faces and matching the expected hand, rivers, meld and turn. These slots remain ineligible for clicks.
+When the intended tile rises, the previously hovered tile may drop back into place. If only the original target is raised, the reader can take an immediate second frame to recheck the slot, hand and turn before the first retry. The delay after Skip still applies. A highlight can change how an existing five in any river is read. This keeps the original legal target and retry count intact. The hand and each newly discarded tile still distinguish red and regular fives.
+
+After a unique chi or pon, the reader can recover dimmed kuikae tiles only by classifying their faces and matching the expected hand, rivers, meld and turn. These slots remain ineligible for clicks.
 
 ### Checking actual discards
 
 The desktop app keeps about 4,096 local decision events. Run `python src/discard_audit.py live/自动决策.jsonl` to group repeated clicks on the same turn. Use `--left` for leftmost tiles, `--issues` for mismatches, unresolved cuts and missing post-call clicks, or `--csv filename` to create a report. New records use a zero-based `slot`. For older records the tool infers the first slot only when that tile is unique in the hand and the coordinates agree.
 
-Direct receipts require two matching river observations. Later corroboration requires the tile removed from the hand to match the river extension. Elapsed time runs to the confirming observation, which can be a later turn. The evidence identifies the discarded tile but cannot distinguish automation, manual intervention and client timeouts.
+If the target changes mid-turn, the audit reports the number of switches in `target_switches` and the final choice in `last_target`. It compares the actual discard to the first choice. The `--issues` flag includes these turns even when the discard ultimately matches.
+
+Direct receipts require two matching observations of the new discard. Later corroboration requires the tile removed from the hand to match the river extension. Elapsed time runs to the confirming observation, which can be a later turn. The evidence identifies the discarded tile but cannot distinguish automation, manual intervention and client timeouts.
 
 ## 3. Inventory and legal actions
 

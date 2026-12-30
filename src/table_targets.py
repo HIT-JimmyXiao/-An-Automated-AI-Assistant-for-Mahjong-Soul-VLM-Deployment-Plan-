@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from actions import own_kans, reactions
-from engine import Board, INDEX, counts, waits
+from engine import Board, INDEX, counts, waits, same_river_faces
 
 
 def _map(src, edge, x, y):
@@ -322,7 +322,7 @@ def _covered_wait(src, before, b, index):
     if (not old or not 6 <= len(fresh) < len(old)
             or before._client_size != b._client_size
             or before.hand != b.hand
-            or any(list(map(INDEX.get,r)) != list(map(INDEX.get,s))
+            or any(not same_river_faces(r,s)
                    for r,s in zip(before.rivers[1:],b.rivers[1:]))
             or before.indicators != b.indicators or before.melds != b.melds
             or before.riichi != b.riichi or INDEX[b.hand[index]] in before.banned or b.incoming >= 0
@@ -341,7 +341,7 @@ def _covered_wait(src, before, b, index):
     j = 0
     for x,y,tile in old:
         if j < len(fresh) and abs(fresh[j][0]-x) <= 12 and abs(fresh[j][1]-y) <= 14:
-            if fresh[j][2] != tile:
+            if not same_river_faces((tile,), (fresh[j][2],)):
                 return False
             j += 1
         elif not (left <= x <= right and top <= y <= bottom):
@@ -375,8 +375,8 @@ def verify_discard(src,key,point,model,before=None,*,post_call=None,blocked=None
     if post_call is not None and (b.hand!=post_call.hand or b.banned!=post_call.banned
             or INDEX[b.hand[slots[0]]] in post_call.banned):
         return reject('hand')
-    if tuple(b.rivers[0])==key[7][0]:return True
-    if before is not None and tuple(before.rivers[0])==key[7][0]:
+    if same_river_faces(key[7][0],b.rivers[0]):return True
+    if before is not None and same_river_faces(key[7][0],before.rivers[0]):
         if _covered_wait(src,before,b,slots[0]):return True
         if len(b.rivers[0])<len(before.rivers[0]):return reject('panel')
     return reject('river')

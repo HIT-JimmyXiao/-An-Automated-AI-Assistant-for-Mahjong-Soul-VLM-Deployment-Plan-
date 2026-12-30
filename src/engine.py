@@ -14,6 +14,11 @@ HONORS = "东南西北白发中"
 PLAYERS = ("自家","下家","对家","上家")
 INDEX = {t:i for i,t in enumerate(TILES)}
 INDEX.update({'0m':4,'0p':13,'0s':22})
+def same_river_faces(old,visible):
+    """Only for existing discards. Hover highlights can mask red-five ink."""
+    return len(old)==len(visible) and all(
+        a in INDEX and INDEX[a]==INDEX.get(b) for a,b in zip(old,visible))
+
 def title(t):
     if t not in INDEX: return "？"
     return HONORS[int(t[0])-1] if t[1]=='z' else ('赤5' if t[0]=='0' else t[0]) + dict(m='万',s='索',p='筒')[t[1]]

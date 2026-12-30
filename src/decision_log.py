@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from uuid import uuid4
 
-from engine import INDEX, title
+from engine import INDEX, title, same_river_faces
 from paths import LIVE
 
 
@@ -92,7 +92,7 @@ def _observed_tile(before, current):
         return None
     if removed != taken or visible[:len(indicators)] != indicators:
         return None
-    if len(river) != len(old) + 1 or river[:-1] != old:
+    if len(river) != len(old) + 1 or not same_river_faces(old, river[:-1]):
         return None
     return river[-1] if river[-1] in INDEX else None
 

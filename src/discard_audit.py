@@ -1,7 +1,8 @@
 """Offline discard reconciliation. Indices and hand slots are zero-based.
 
-A match concerns the tile that appeared, not who played it. The elapsed time
-ends at a receipt or the next corroborating snapshot, not at server acceptance.
+A match compares the first target with the tile that appeared. It cannot
+identify who played it. The elapsed time ends at a receipt or the next
+corroborating snapshot, not at server acceptance.
 """
 import argparse
 from collections import Counter
@@ -49,12 +50,33 @@ def _slot(e):
     return None
 
 
+_RED = {'0m': '5m', '0p': '5p', '0s': '5s'}
+
+
+def _same_river(a, b):
+    # Keep this offline CLI independent of the game engine and its extensions.
+    # Only existing river faces can flicker. A new discard must match exactly.
+    return len(a) == len(b) and all(_RED.get(x, x) == _RED.get(y, y) for x, y in zip(a, b))
+
+
 def _retry(e, f):
     a, b = e.get('board'), f.get('board')
-    return (a and b and _cut(e) and _cut(f) and e.get('target') == f.get('target')
-            and _round(a) == _round(b) and a['left'] == b['left']
-            and a['hand'] == b['hand'] and a['rivers'][0] == b['rivers'][0]
-            and a['taken'][0] == b['taken'][0] and a['melds'][0] == b['melds'][0])
+    if not (a and b and _cut(e) and _cut(f) and _round(a) == _round(b)
+            and a['left'] == b['left'] and a['hand'] == b['hand']
+            and a['taken'][0] == b['taken'][0] and a['melds'][0] == b['melds'][0]
+            and _same_river(a['rivers'][0], b['rivers'][0])):
+        return False
+    if e.get('target') == f.get('target'):
+        return True
+    # A changed target needs stronger evidence of the very same turn.
+    return (None not in _round(a) and a['kyoku'] and a['left'] >= 0
+            and e.get('target') in a['hand'] and f.get('target') in a['hand']
+            and e['label'].startswith('立直') == f['label'].startswith('立直')
+            and not a.get('missing') and not b.get('missing')
+            and all(a.get(k) == b.get(k) for k in ('indicators', 'riichi', 'incoming',
+                    'melds', 'taken', 'ankans', 'banned', 'prompts'))
+            and len(a['rivers']) == len(b['rivers']) == 4
+            and all(_same_river(r, s) for r, s in zip(a['rivers'][1:], b['rivers'][1:])))
 
 
 def _groups(events):
@@ -71,7 +93,9 @@ def _groups(events):
             continue
         if e.get('event') != 'sent':
             e = {}
-        if not groups or not _retry(groups[-1][-1][1], e):
+        previous = groups[-1][-1] if groups else None
+        if (not previous or (previous[2] and previous[2][1].get('discard'))
+                or not _retry(previous[1], e)):
             groups.append([])
         groups[-1].append([i, e, None])
     return groups
@@ -130,14 +154,17 @@ def _later(groups):
         if not tile:
             continue
         old, new = (s['board']['rivers'][0] for s in (e, f))
-        if new == old + [tile]:
+        if new[-1:] == [tile] and _same_river(old, new[:-1]):
             evidence[i] = (tile, groups[i+1][0])
-        elif (new == old and _cut(e) and _cut(f) and i+2 < len(groups)):
+        elif (_same_river(old, new) and _cut(e) and _cut(f) and i+2 < len(groups)):
             # One stale river may catch up at the following draw. Verify
             # both hand transitions and both new faces in temporal order.
             g = shots[i+2]
             second = _removed(f, g)
-            if second and g['board']['rivers'][0] == old + [tile, second]:
+            if not second:
+                continue
+            river = g['board']['rivers'][0]
+            if river[-2:] == [tile, second] and _same_river(old, river[:-2]):
                 evidence[i] = (tile, groups[i+2][0])
                 evidence[i+1] = (second, groups[i+2][0])
     return evidence
@@ -154,7 +181,7 @@ def _elapsed(start, end):
 
 
 def audit(events):
-    """Return one row per proposed cut and any evidenced unlogged post-call cut."""
+    """Return one row per discard turn and any evidenced unlogged post-call cut."""
     groups = _groups(events)
     later = _later(groups)
     rows = []
@@ -166,12 +193,17 @@ def audit(events):
         proof, observed = receipt or (None, {})
         discard = observed.get('discard')
         slot = None
+        switches = 0
         if _cut(first):
-            slots = {_slot(e) for _,e,_ in group}
+            targets = [e.get('target') for _, e, _ in group]
+            switches = sum(a != b for a, b in zip(targets, targets[1:]))
+            slots = {_slot(e) for _, e, _ in group if e.get('target') == target}
             if len(slots) == 1:
                 slot = slots.pop()
-            if (target and discard and observed.get('target') == target
-                    and observed.get('matches') is (target == discard)):
+            # The receipt describes the last click. Score the whole turn
+            # against the first choice even when a later click changed it.
+            if (target and discard and observed.get('target') == last.get('target')
+                    and observed.get('matches') is (last.get('target') == discard)):
                 status = 'confirmed' if discard == target else 'mismatch'
             elif i in later and target:
                 discard, (proof, observed, _) = later[i]
@@ -189,7 +221,8 @@ def audit(events):
                          kyoku=b.get('kyoku'), honba=b.get('honba'), seat=b.get('seat'),
                          left=b.get('left'), label=first['label'], target=target, slot=slot,
                          attempts=0 if status == 'call_gap' else len(group), discard=discard,
-                         status=status, evidence=proof, elapsed_s=_elapsed(first, observed)))
+                         status=status, evidence=proof, elapsed_s=_elapsed(first, observed),
+                         target_switches=switches, last_target=last.get('target')))
     return rows
 
 
@@ -197,11 +230,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('journal', type=Path)
     parser.add_argument('--left', action='store_true', help='Only first-slot cuts')
-    parser.add_argument('--issues', action='store_true', help='Only unresolved cuts, differences and gaps')
+    parser.add_argument('--issues', action='store_true', help='Only unresolved cuts, differences, target switches and gaps')
     parser.add_argument('--csv', type=Path, help='Save a new UTF-8 CSV instead of printing TSV')
     args = parser.parse_args()
     rows = [r for r in audit(load(args.journal)) if (not args.left or r['slot'] == 0)
-            and (not args.issues or r['status'] not in ('confirmed', 'later_match'))]
+            and (not args.issues or r['target_switches'] or r['status'] not in ('confirmed', 'later_match'))]
     if not rows:
         return
     def write(stream, delimiter):
