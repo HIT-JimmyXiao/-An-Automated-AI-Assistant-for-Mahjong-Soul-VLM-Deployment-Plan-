@@ -202,6 +202,26 @@ class LobbyTests(unittest.TestCase):
             self.assertIsNone(lobby.observe(frame)[1])
             self.assertEqual(lobby.observe(frame)[1],(915,254) if room=='铜之间' else None)
 
+    def test_bronze_mode_header_preserves_bearing_at_multiple_sizes(self):
+        from room_title import _GLYPHS
+        frame=glyph_page(_SILVER)
+        ref=cv2.resize((_GLYPHS['铜']*85).astype(np.uint8),(40,40),interpolation=cv2.INTER_CUBIC)
+        for offset in (0,1):
+            patch=frame[153:189,870:906]
+            patch[:]=0
+            patch[ref[offset:offset+36,offset:offset+36]>112]=(58,161,216)
+            for size in ((1280,684),(2560,1369),(2536,1344),(1920,1080),(960,540)):
+                page=cv2.resize(frame,size)
+                words=_layout(page)
+                self.assertEqual([v.text for v in words],['铜之间','四人东','四人南','三人东'])
+                self.assertIsNone(Lobby()._decide(words,*size)[1])
+                for index,mode in enumerate(('四人东','四人南'),1):
+                    l=Lobby(mode,'铜之间')
+                    self.assertIsNone(l.observe(page)[1])
+                    self.assertEqual(l.observe(page),('铜之间 · '+mode,(words[index].x,words[index].y)))
+        frame[153:189,887:906]=0
+        self.assertFalse(_layout(frame))
+
     def test_join_midgame_and_return_safely(self):
         self.assertTrue(self.title())
         self.assertIsNone(self.twice([word('再来一场', 970,610)]))

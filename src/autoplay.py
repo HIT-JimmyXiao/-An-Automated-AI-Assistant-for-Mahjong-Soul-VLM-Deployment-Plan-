@@ -475,11 +475,15 @@ class Session:
             self.status='等待画面变化 · '+label
             return False
         if repeat and menu and self.retries>=1:
-            # Retry only an independently verified result or rematch step.
-            # Never requeue via ordinary room selection or a generic OK.
+            # Entry steps are rechecked on the dispatch frame as well.
+            # Keep their retry delay within the lobby's 35 s OCR context.
             verified_steps=(SUMMARY_ACTION,RANK_ACTION,POINTS_ACTION,REWARD_ACTION,
                             self.lobby.expected+' · 再来一场','确认匹配 · '+self.lobby.expected)
-            if label not in verified_steps+room_fallback.ACTIONS or now-self.last_at<min(60,10*(self.retries+1)):
+            if label in self.lobby.entry_steps:
+                delay=min(20,5*(self.retries+1))
+            else:
+                delay=min(60,10*(self.retries+1)) if label in verified_steps+room_fallback.ACTIONS else float('inf')
+            if now-self.last_at<delay:
                 self.status='等待菜单变化 · '+label
                 return False
         if repeat and now-self.last_at<retry_delay(label,self.retries):

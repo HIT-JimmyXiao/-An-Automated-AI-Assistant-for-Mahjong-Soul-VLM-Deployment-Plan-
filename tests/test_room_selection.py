@@ -239,6 +239,61 @@ class RoomSelectionTests(unittest.TestCase):
                     self.clock.return_value += 1.
                 self.post.assert_called_once_with(11, (525, 500), (1280, 720))
 
+    def pair(self, session, at):
+        for t in (at, at+.8):
+            self.clock.return_value=t
+            session.menu(self.grab, FRAME)
+
+    def test_missed_ocr_clicks_can_retry_beyond_two_sends_for_each_entry_step(self):
+        for room, _ in ROOMS:
+            for mode, _ in MODES:
+                self.post.reset_mock()
+                s=Session(mode,room=room)
+                for i,labels in enumerate((('段位場','友人場'),('銅之間','銀之間','金之間'),
+                                           (room,'四人東','四人南','三人東'))):
+                    self.words.return_value=column(*labels)
+                    start=100.+i*40.
+                    for dt,expected in ((0,1),(2,1),(6,2),(12,2),(17,3),(33,4)):
+                        self.pair(s,start+dt)
+                        self.assertEqual(self.post.call_count,4*i+expected,(room,mode,labels,dt))
+                        self.assertEqual(s.menu_step,s.lobby.entry_steps[i])
+                        self.assertEqual(s.menu_attempt,expected)
+                self.words.return_value=column(room,'四人東','四人南','取消匹配')
+                self.pair(s,start+55)
+                self.assertEqual(self.post.call_count,12)
+                self.words.return_value=column(room,'四人東','四人南')
+                self.pair(s,start+70)
+                self.assertEqual(self.post.call_count,12)
+
+    def test_home_veto_on_dispatch_and_retry_after_rejected_proposal(self):
+        s=Session('四人东')
+        home=column('段位場','好友','友人場')
+        self.words.side_effect=[home,home,home+column('確認購買')]
+        self.pair(s,10.)
+        self.post.assert_not_called()
+        self.words.side_effect=None
+        self.words.return_value=home
+        self.pair(s,12.)
+        self.post.assert_called_once()
+
+    def test_visible_contours_dont_override_queue_or_transaction_on_retry(self):
+        s=Session('四人东',room='铜之间')
+        words=[_Word(v.text,v.confidence,v.x,v.y,True)
+               for v in column('銅之間','四人東','四人南','三人東')]
+        self.words.return_value=words
+        self.pair(s,10.)
+        with patch('lobby._layout',return_value=words), patch('lobby.Lobby._ocr_words') as extra:
+            for i,label in enumerate(('正在匹配','匹配中','取消匹配','匹配成功','銅幣不足','購買','確認')):
+                extra.return_value=column(label)
+                self.pair(s,17.+i*2.)
+                self.post.assert_called_once()
+            extra.return_value=[]
+            self.pair(s,34.)
+            self.assertEqual(self.post.call_count,2)
+            s.set_finish_after(True)
+            self.pair(s,51.)
+            self.assertEqual(self.post.call_count,2)
+
     def test_replay_cannot_reuse_an_old_or_uncertain_title(self):
         lobby = Lobby('四人东', room='铜之间')
         self.title.return_value = (lobby.expected, .99)

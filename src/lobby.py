@@ -32,6 +32,8 @@ _HOME = {'友人场','比赛场','大会室','活动场','休闲场','特殊场'
 SUPPORTED_ROOMS = ('银之间','铜之间')
 _MODES = {p+'人'+d+suffix for p in '三四' for d in '东南' for suffix in ('','风','场','风场')}
 _RETURN = {'返回大厅','回到大厅','返回主界面','回到首页','返回首页'}
+_QUEUED = ('匹配中','取消匹配','等待匹配','匹配成功','正在匹配','正在寻找对局')
+_DIALOG = {'确认','确定','同意','继续','关闭','下一步'}
 _REPLAY = {'再来一场','再来一局','再战一场','再战一次','再次匹配'}
 _FINAL = {'终局','对局结束','对局结果','对局结算','比赛结束','比赛结果','最终成绩','最终顺位',
           '最终结果','成绩结算','对战结果','段位点','段位分','结算','游戏结束'}
@@ -101,10 +103,16 @@ def _glyph(code, height):
     return np.unpackbits(np.frombuffer(b64decode(code),np.uint8)).reshape(height,-1)*255
 
 
-def _bronze_heading():
+def _bronze_heading(compact=False):
     """Mode menus share 之間. Match the distinct left glyph in full."""
     from room_title import _GLYPHS
     ref=cv2.resize(_glyph(_SILVER[0][2],18),(104,36))
+    if compact:
+        # The lobby raster has a narrower right radical than the table
+        # label. Retain the bearing instead of stretching the ink to fit.
+        ref[:,:36]=cv2.resize((_GLYPHS['铜']*85).astype(np.uint8),(40,40),
+                              interpolation=cv2.INTER_CUBIC)[:36,:36]
+        return ref
     ref[:,:36]=0
     glyph=_GLYPHS['铜'][2:17,2:17]
     ref[5:34,4:36]=cv2.resize((glyph*85).astype(np.uint8),(32,29))
@@ -117,10 +125,10 @@ def _room_layout(img):
         a = cv2.resize(img,(cols,684),interpolation=cv2.INTER_AREA)
         x0 = round(.48*cols)
         header = _ink(a[128:214,x0:], 'gold')
-        for group,bronze in ((_RANKED,False),(_SILVER,False),(_SILVER,True)):
+        for group,bronze in ((_RANKED,0),(_SILVER,0),(_SILVER,1),(_SILVER,2)):
             name,_,code = group[0]
             if bronze:
-                name,ref2='铜之间',_bronze_heading()
+                name,ref2='铜之间',_bronze_heading(compact=bronze==2)
             else:
                 ref2=cv2.resize(_glyph(code,18),(104,36),interpolation=cv2.INTER_LINEAR)
             sim = cv2.matchTemplate(header,ref2,cv2.TM_CCOEFF_NORMED)
@@ -132,11 +140,14 @@ def _room_layout(img):
                 continue
             # A different room also ends in 之間. Require the complete first
             # character, including the right half which disambiguates 銀/銅.
-            title = header[v:v+36,u:u+104]
-            if group is _SILVER and any(cv2.matchTemplate(
-                    title[:,left:36],ref2[:,left:36],cv2.TM_CCOEFF_NORMED)[0,0] < .69
-                    for left in (0,17)):
-                continue
+            if group is _SILVER:
+                # Rounding during scaling may move 銅 one pixel relative
+                # to 之間. Both tests must pass at the *same* alignment.
+                pad = 1 if bronze==2 and u and v and v+36<len(header) else 0
+                scores = [cv2.matchTemplate(header[v-pad:v+36+pad,u+left-pad:u+36+pad],
+                          ref2[:,left:36],cv2.TM_CCOEFF_NORMED) for left in (0,17)]
+                if np.minimum(*scores).max() < .69:
+                    continue
             cx,cy = x0+u+52, 128+v+18
             if not .54*cols <= cx <= .89*cols or not 153 <= cy <= 189:
                 continue
@@ -361,6 +372,10 @@ class Lobby:
         self._candidate = None
         self._verified = None
         self._last = self._prior = None
+
+    @property
+    def entry_steps(self):
+        return '进入段位场','选择'+self.room,self.room+' · '+self.mode
 
     @property
     def confirmed(self):
@@ -626,6 +641,10 @@ class Lobby:
         labels = _layout(img)
         if labels:
             return labels
+        return self._ocr_words(img)
+
+    def _ocr_words(self,img):
+        h,w = img.shape[:2]
         engine = self._engine()
         # Detect once, recognize only plausible horizontal UI text. All
         # surviving positions still use client pixels, including on ultrawide.
@@ -672,7 +691,7 @@ class Lobby:
                 return v
             return None
 
-        if any(s in label for s in ('匹配中','取消匹配','等待匹配','匹配成功') for label in labels):
+        if any(s in label for s in _QUEUED for label in labels):
             self._verified = None
             return '匹配中，等待牌桌', None, None
         if any(term in s for term in _BLOCK for s in labels):
@@ -721,21 +740,28 @@ class Lobby:
 
         if titles:
             return '牌桌标题可见，等待发牌', None, None
-        if labels & {'确认','确定','同意','继续','关闭','下一步'}:
+        if labels & _DIALOG:
             return '等待弹窗关闭', None, None
 
         modes = labels & _MODES
         rooms = labels & _ROOMS
         anchored = bool(words) and all(v.anchored for v in words)
+        # Sending the previous click does not prove that the page advanced.
+        # OCR-only retries inherit just that action on the same canvas.
+        def retry(label,stage):
+            return (self._last and self._last[0]==(label,stage,w,h)
+                    and self._stage==stage and monotonic()-self._last[1]<35)
         if modes:
-            if (self._stage != 'room' and not anchored) or rooms != {self.room} or self.room not in strong or labels & _HOME:
+            if (not (self._stage=='room' or anchored or retry(self.entry_steps[2],'queue'))
+                    or rooms != {self.room} or self.room not in strong or labels & _HOME):
                 return '房间或模式未确认', None, None
             mode = pick({self.mode + suffix for suffix in ('','风','场','风场')}, left=.30)
             if mode and len(strong & _MODES) >= 2:
                 return self.room+' · ' + self.mode, mode, 'queue'
             return '等待明确的' + self.mode + '按钮', None, None
         if rooms:
-            if (self._stage == 'ranked' or anchored) and len(strong & _ROOMS) >= 2 and not labels & _HOME:
+            if ((self._stage=='ranked' or anchored or retry(self.entry_steps[1],'room'))
+                    and len(strong & _ROOMS) >= 2 and not labels & _HOME):
                 selected = pick({self.room}, left=.30)
                 if selected:
                     return '选择'+self.room, selected, 'room'
@@ -789,7 +815,7 @@ class Lobby:
                 and max(abs(old[1].x-target.x), abs(old[1].y-target.y)) <= .015*h):
             return label + ' · 等待第二帧', None
         self._candidate = None
-        self._prior = self._stage, self._entered, self._verified
+        self._prior = self._stage, self._entered, self._verified, self._last
         self._last = key, now
         self._stage, self._entered = following, now
         if label==REWARD_ACTION:
@@ -801,13 +827,12 @@ class Lobby:
 
     def recheck_queue(self,img,label,point):
         """Revalidate room-specific menu actions on the actual dispatch frame."""
-        if label not in ('选择'+self.room, self.room+' · '+self.mode,
-                         self.expected+' · 再来一场', '确认匹配 · '+self.expected):
+        if label not in (*self.entry_steps,self.expected+' · 再来一场','确认匹配 · '+self.expected):
             return True
         if not _valid(img):return False
         probe=copy(self)
         if self._prior is not None:
-            probe._stage,probe._entered,probe._verified=self._prior
+            probe._stage,probe._entered,probe._verified,probe._last=self._prior
         start=monotonic()
         try:
             if label.startswith('确认匹配'):
@@ -819,6 +844,13 @@ class Lobby:
                     return False
                 actual,target,_=probe._decide(words,img.shape[1],img.shape[0])
                 if actual!=label:return False
+                if (label in self.entry_steps and probe._last and probe._last[0][0]==label
+                        and _layout(img)):
+                    # Menu contours can survive behind a matching overlay.
+                    # Read the current frame for vetoes before repeating.
+                    if any(v.text in _DIALOG or any(t in v.text for t in _QUEUED+_BLOCK)
+                           for v in probe._ocr_words(img)):
+                        return False
             return bool(target and (target.x,target.y)==point and monotonic()-start<2.)
         except (ValueError,RuntimeError,TypeError,OSError,cv2.error):
             return False
@@ -826,5 +858,5 @@ class Lobby:
     def not_sent(self):
         """Roll back a suggestion rejected by the caller's fresh-frame checks."""
         if self._prior is not None:
-            self._stage, self._entered, self._verified = self._prior
-            self._prior = self._candidate = self._last = None
+            self._stage, self._entered, self._verified, self._last = self._prior
+            self._prior = self._candidate = None
