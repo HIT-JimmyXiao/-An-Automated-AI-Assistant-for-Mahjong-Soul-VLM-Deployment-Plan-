@@ -295,11 +295,17 @@ def _rank_layout(img):
     return True
 
 
+def _score_value(row):
+    text,confidence=row
+    value=text.strip().replace('−','-').replace('－','-')
+    if .90<=confidence<=1. and re.fullmatch(r'-?[0-9]{1,6}',value):
+        return int(value)
+    return None
+
+
 def _standing_scores(rows):
-    values=[t.strip().replace('−','-') for t,_ in rows]
-    if len(values)!=4 or any(not p>=.90 for _,p in rows):return False
-    if not all(re.fullmatch(r'-?[0-9]{1,6}',v) for v in values):return False
-    scores=list(map(int,values))
+    scores=list(map(_score_value,rows))
+    if len(scores)!=4 or None in scores:return False
     return scores==sorted(scores,reverse=True) and sum(scores)==100000
 
 
@@ -515,6 +521,27 @@ class Lobby:
         first,second=(_norm(t) for t,_ in lines)
         return first==second and bool(re.fullmatch(r'[0-9]{1,5}/[1-9][0-9]{3,4}',first))
 
+    def _rank_scores(self,img,boxes,rows):
+        if _standing_scores(rows):return True
+        # The edge of the avatar can add a character before a short score
+        # (e.g. Y-300). Reread the pixels, never strip arbitrary prefixes or
+        # infer the missing value from the other three players.
+        scores=list(map(_score_value,rows))
+        if len(scores)!=4 or None not in scores or not _rank_layout(img):
+            return False
+        missing=[i for i,value in enumerate(scores) if value is None]
+        crops=[(boxes[i][0],boxes[i][1],boxes[i][2]-dw,boxes[i][3]+dh)
+               for i in missing for dw,dh in ((6,3),(12,-3))]
+        checks=self._fixed_words(img,crops)
+        if len(checks)!=len(crops):return False
+        verified=list(rows)
+        for index,i in enumerate(missing):
+            a,b=checks[2*index:2*index+2]
+            if _score_value(a) is None or _score_value(a)!=_score_value(b):
+                return False
+            verified[i]=a
+        return _standing_scores(verified)
+
     def _finish_page(self,img,*,passive=False):
         # The animated results leave the underlying playfield visible. OCR
         # often drops the second character of 確認. Verify the actual strokes,
@@ -549,10 +576,29 @@ class Lobby:
             check=self._fixed_words(cv2.convertScaleAbs(img,alpha=2.4),[(274,267,150,24)])
             if len(check)==1 and _norm(results[0][0]) in (self.expected,self.room+'四人束'):
                 results=[check[0],*results[1:]]
-        if len(results)!=len(boxes) or not results[1][1]>=.90:return []
+        if len(results)!=len(boxes) or _norm(results[1][0])!='终局':return []
+        if not results[1][1]>=.90:
+            # Some window sizes clip the heading. Recheck the same text
+            # twice, and only when the four final rank badges are visible.
+            if (not .85<=results[1][1]<.90 or summary or blue_fraction>=.10
+                    or not _rank_layout(img)):
+                return []
+            heads=self._fixed_words(img,[(1250,110,63,40),(1250,109,76,38)])
+            if len(heads)!=2 or not all(_norm(t)=='终局' and p>=.95 for t,p in heads):
+                return []
         results=[self.resolve_title(img,results[0]),*results[1:]]
         room,header,progress=[_norm(txt) for txt,_ in results[:3]]
-        if header!='终局':return []
+        # At small scales the dim 東 can be read as 束. Require a separate
+        # reading of the actual room glyph and mode on this standings page.
+        ambiguous=(self.mode=='四人东' and room==self.room+'四人束')
+        faint=(room==self.expected and .80<=results[0][1]<.90)
+        if (h<900 and (ambiguous or faint) and not summary
+                and blue_fraction<.10 and _rank_layout(img)):
+            name,confidence=self._title(cv2.convertScaleAbs(img,alpha=6. if h<650 else 2.4))
+            if name and name!=self.expected:return []
+            if name==self.expected and confidence>=.93:
+                room=name
+                results=[(name,confidence),*results[1:]]
         # Winner artwork sometimes covers the room name. Only carry forward
         # this client's unexpired table check for a complete four-seat ranking.
         # This path cannot select a room, request a rematch or renew the check.
@@ -562,7 +608,7 @@ class Lobby:
             if (not self.confirmed or summary or blue_fraction>=.10
                     or not results[0][1]<.90 or any(s in room for s in self.other | set(_BLOCK))
                     or any(s in room for s in ('铜' if self.room=='银之间' else '银','金','玉','王座','三',opposite))
-                    or not _standing_scores(results[3:7]) or not _rank_layout(img)):
+                    or not _rank_layout(img) or not self._rank_scores(img,boxes[3:7],results[3:7])):
                 return []
             return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),
                     _Word(header,1.,w//2,round(108*k),True),
@@ -598,7 +644,7 @@ class Lobby:
         elif progress_ok or self._wide_progress(img):
             stage='段位分'
         else:
-            if not _standing_scores(results[3:7]):return []
+            if not self._rank_scores(img,boxes[3:7],results[3:7]):return []
             stage='最终顺位'
         return [_Word(room,1.,round(274*k),round(267*k),True),
                 _Word(header,1.,w//2,round(108*k),True),_Word(stage,1.,w//2,h//2,True),

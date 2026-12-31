@@ -169,6 +169,72 @@ class OccludedRanksTests(unittest.TestCase):
                 self.words[3:7] = [(s, .99) for s in scores]
                 self.assert_no_action()
 
+    def test_short_negative_score_needs_two_clear_rereads_and_two_frames(self):
+        self.words[:7] = [('銀之間·四人東', .96), ('終局', .96), ('', 0.),
+                          ('44100', .99), ('28900', .99), ('27300', .99), ('Y-300', .86)]
+        def read(img, boxes):
+            if len(boxes) == 7:
+                return self.words[:7]
+            self.assertEqual(len(boxes), 2)
+            self.assertNotEqual(boxes[0], boxes[1])
+            self.assertTrue(all(b[:2] == (1821, 1095) and b[2] < 128 for b in boxes))
+            return [('−300', .98), ('-300', .99)]
+        with patch.object(self.lobby, '_fixed_words', side_effect=read):
+            self.assertIsNone(self.lobby.observe(self.img)[1])
+            self.clock.return_value += .8
+            self.assertEqual(self.lobby.observe(self.img), ('最终顺位 · 确认', CONFIRM))
+
+    def test_invalid_or_missing_reread_must_not_infer_fourth_score(self):
+        self.words[0] = ('銀之間·四人東', .98)
+        self.words[3:7] = [('44100', .99), ('28900', .99), ('27300', .99), ('Y-300', .95)]
+        good = ('-300', .99)
+        for checks in ([], [good], [good, ('-300', .89)], [good, ('300', .99)],
+                       [('Y-300', .98)]*2, [('300', .99)]*2, [('-200', .99)]*2):
+            with self.subTest(checks=checks), patch.object(self.lobby, '_fixed_words',
+                    side_effect=[self.words[:7], checks]):
+                self.assertFalse(self.lobby._finish_page(self.img))
+        self.layout.return_value = False
+        with patch.object(self.lobby, '_fixed_words', return_value=self.words[:7]) as read:
+            self.assertFalse(self.lobby._finish_page(self.img))
+            read.assert_called_once()
+
+    def test_score_reread_does_not_change_clear_but_conflicting_numbers(self):
+        self.words[0] = ('銀之間·四人東', .98)
+        self.words[6] = ('100', .98)
+        with patch.object(self.lobby, '_fixed_words', return_value=self.words[:7]) as read:
+            self.assertFalse(self.lobby._finish_page(self.img))
+            read.assert_called_once()
+
+    def test_small_standings_need_an_independent_read_of_ambiguous_east(self):
+        small = np.zeros((540, 960, 3), np.uint8)
+        self.words[0] = ('銀之間·四人束', .85)
+        for title in (('', 0.), ('银之间四人东', .89), ('银之间四人南', .99),
+                      ('铜之间四人东', .99)):
+            self.title.return_value = title
+            self.assertFalse(self.lobby._finish_page(small))
+        self.title.return_value = ('银之间四人东', .97)
+        self.assertEqual(self.lobby._finish_page(small)[2].text, '最终顺位')
+        self.layout.return_value = False
+        self.assertFalse(self.lobby._finish_page(small))
+
+    def test_faint_heading_needs_two_exact_high_confidence_rereads(self):
+        self.words[:2] = [('銀之間·四人東', .98), ('終局', .88)]
+        ok = ('終局', .97)
+        for checks,expected in (([ok,ok], True), ([ok], False),
+                                ([ok,('流局',.99)], False), ([('终局',.89),ok], False)):
+            with patch.object(self.lobby, '_fixed_words', side_effect=[self.words[:7],checks]):
+                self.assertEqual(bool(self.lobby._finish_page(self.img)), expected)
+        self.layout.return_value = False
+        with patch.object(self.lobby, '_fixed_words', return_value=self.words[:7]) as read:
+            self.assertFalse(self.lobby._finish_page(self.img))
+            read.assert_called_once()
+
+    def test_contradictory_second_read_overrides_recent_table(self):
+        self.verify_table()
+        self.words[0] = ('銀之間·四人束', .87)
+        self.title.return_value = ('铜之间四人东', .99)
+        self.assertFalse(self.lobby._finish_page(np.zeros((768,1366,3), np.uint8)))
+
     def test_rank_evidence_never_authorizes_blue_replay(self):
         self.verify_table()
         self.img[1215:1295, 1780:2048] = (180, 90, 55)
