@@ -58,7 +58,7 @@ class RoomSelectionTests(unittest.TestCase):
         self.assertEqual(Lobby().expected, '银之间四人东')
         self.assertEqual(Session('四人南').lobby.expected, '银之间四人南')
         for constructor in (Lobby, Session):
-            for mode, room in (('三人东', '铜之间'), ('四人东', '金之间'), ('四人南', '')):
+            for mode, room in (('三人东', '铜之间'), ('四人南', '金之间'), ('四人南', '')):
                 with self.assertRaises(ValueError):
                     constructor(mode, room=room)
 
@@ -253,17 +253,17 @@ class RoomSelectionTests(unittest.TestCase):
                                            (room,'四人東','四人南','三人東'))):
                     self.words.return_value=column(*labels)
                     start=100.+i*40.
-                    for dt,expected in ((0,1),(2,1),(6,2),(12,2),(17,3),(33,4)):
+                    for dt,expected in ((0,1),(2,1),(6,2),(12,2),(17,3)):
                         self.pair(s,start+dt)
-                        self.assertEqual(self.post.call_count,4*i+expected,(room,mode,labels,dt))
+                        self.assertEqual(self.post.call_count,3*i+expected,(room,mode,labels,dt))
                         self.assertEqual(s.menu_step,s.lobby.entry_steps[i])
                         self.assertEqual(s.menu_attempt,expected)
                 self.words.return_value=column(room,'四人東','四人南','取消匹配')
                 self.pair(s,start+55)
-                self.assertEqual(self.post.call_count,12)
+                self.assertEqual(self.post.call_count,9)
                 self.words.return_value=column(room,'四人東','四人南')
                 self.pair(s,start+70)
-                self.assertEqual(self.post.call_count,12)
+                self.assertEqual(self.post.call_count,9)
 
     def test_home_veto_on_dispatch_and_retry_after_rejected_proposal(self):
         s=Session('四人东')

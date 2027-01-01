@@ -66,6 +66,60 @@ class DeskControls(unittest.TestCase):
         self.w.guard=sg.Guard(bytearray(sg._RECORD.size))
         return self.w.guard
 
+    def due_break(self):
+        g=self.install_guard()
+        w=self.w
+        w.break_box.setCurrentIndex(0)
+        w.auto_btn.click()
+        w.play_clock.seconds=6*3600
+        w.poll_auto()
+        self.assertTrue(w.auto.finish_after.is_set())
+        self.assertTrue(self.latest()['break_pending'])
+        self.assertFalse(self.latest()['resume_allowed'])
+        self.assertFalse(w.finish_btn.isChecked())
+        self.assertFalse(g.token)
+        return w,g
+
+    def test_rest_only_on_confirmed_finish(self):
+        w,g=self.due_break()
+        with patch.object(w,'close') as close:
+            w.poll_auto()
+            close.assert_not_called()
+            w.auto.finished.set()
+            w.auto.stopped.set()
+            w.poll_auto()
+            close.assert_called_once()
+            self.assertTrue(w.restarting and w.resting and g.rest)
+            w.auto=None
+            w.publish_auto()
+            s=self.latest()
+            self.assertTrue(s['resting'])
+            self.assertFalse(s['enabled'] or s['resume_allowed'] or s['watchdog'])
+            self.assertGreater(s['break_until'],time.time()+3595)
+
+    def test_manual_finish_overrides_automatic_break(self):
+        w,g=self.due_break()
+        w.finish_btn.click()
+        self.assertFalse(self.latest()['break_pending'])
+        self.assertTrue(w.finish_btn.isChecked())
+        w.break_box.setCurrentIndex(2)
+        self.assertTrue(w.auto.finish_after.is_set())
+        w.auto.finished.set()
+        w.poll_auto()
+        self.assertFalse(g.token or w.resting or w.auto)
+
+    def test_change_interval_and_f8_win(self):
+        w,g=self.due_break()
+        w.break_box.setCurrentIndex(1)
+        self.assertFalse(w.auto.finish_after.is_set())
+        self.assertTrue(g.token)
+        w.break_box.setCurrentIndex(0)
+        self.assertTrue(w.play_clock.pending)
+        self.f8.return_value=0x8000
+        w.auto.finished.set()
+        w.poll_auto()
+        self.assertFalse(w.resting or g.token or w.auto)
+
     def test_verified_discard_beats_timeout_and_dialog_changes_do_not(self):
         g=self.install_guard()
         w=self.w
@@ -367,6 +421,26 @@ class DeskControls(unittest.TestCase):
         self.assertFalse(w.auto.lobby.confirmed)
         self.assertEqual(self.latest()['room'],'铜之间')
         self.assertTrue(w.adopt_btn.isHidden())
+
+    def test_throne_adoption_and_lower_tier_recovery(self):
+        from lobby import Lobby
+        g=self.install_guard()
+        w=self.w
+        w.auto_btn.click()
+        w.auto.lobby.seen_title='王座之间四人东'
+        w.poll_auto()
+        w.adopt_btn.click()
+        self.assertEqual(w.room.currentData(),'王座之间 · 四人东')
+        self.assertEqual(g.args[-3:-1],('throne','east'))
+        w.auto.lobby=Lobby('四人东','玉之间')
+        w.auto.room_switch.switched=True
+        w.poll_auto()
+        self.assertEqual(g.args[-3:-1],('jade','east'))
+        self.assertFalse(self.latest()['bronze_fallback'])
+        w.auto.room_switch.blocked=True
+        w.auto.room_switch.reason='铜之间暂不可用，已暂停匹配'
+        w.poll_auto()
+        self.assertFalse(w.auto or g.token or self.latest()['resume_allowed'])
 
     def test_unverified_table_changes_do_not_keep_automation_healthy(self):
         from engine import Board

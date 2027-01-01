@@ -18,8 +18,7 @@ import table_link
 
 STALL = 300
 STALE = 90
-ROOM = {'银之间': 'silver', '铜之间': 'bronze'}
-MODE = {'四人东': 'east', '四人南': 'south'}
+from play_cycle import ROOMS as ROOM, MODES as MODE, OPTIONS
 
 
 def logon_id():
@@ -58,6 +57,8 @@ def positive(x):
 
 
 def gate(s, now):
+    if s.get('resting') or s.get('break_pending'):
+        return 'resting'
     if s.get('restarting'):
         return 'handoff'
     if (s.get('resume_allowed') is not True or s.get('finish_after') is not False
@@ -65,7 +66,7 @@ def gate(s, now):
         return 'inactive'
     if not s.get('logon_id') or s['logon_id'] != logon_id():
         return 'different_login'
-    if (s.get('room') not in ROOM or s.get('mode') not in MODE
+    if ((s.get('room'), s.get('mode')) not in OPTIONS
             or s.get('language') not in ('zh','en')
             or any(type(s.get(k)) is not bool for k in ('background','cpu'))
             or type(s.get('panel_pid')) is not int or s['panel_pid'] <= 0

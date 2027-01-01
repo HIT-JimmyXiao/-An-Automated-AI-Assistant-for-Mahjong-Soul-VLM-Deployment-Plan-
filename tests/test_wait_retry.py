@@ -53,6 +53,90 @@ def key(b, target):
 
 
 class WaitRetry(unittest.TestCase):
+    def test_faded_center_requires_two_reads_matching_call(self):
+        import vision
+        img=canvas()
+        old=Board(kyoku=4,left=15,seat=1,banned=[3])
+        for first,second,expected in [(15,15,15),(15,14,-1),(16,16,-1)]:
+            with self.subTest(first=first,second=second):
+                digits=iter([first,second])
+                def read(a,b,**kw):
+                    b.left,b.kyoku,b.seat=next(digits),4,1
+                b=Board(kyoku=0,left=-1,seat=1)
+                b.warnings.append('场风待校对')
+                with patch.object(vision,'read_center',side_effect=read):
+                    vision._recheck_call_center(img,b,old)
+                self.assertEqual(b.left,expected)
+                self.assertEqual(bool(b.warnings),expected==-1)
+
+    def test_compact_river_recheck_cannot_override_strong_or_split_evidence(self):
+        from vision import _recheck_opponent_faces
+        img=canvas()
+        old=Board()
+        old.rivers[3]=['7s']
+        old._retry_slot=7
+        boxes=[(3,(1,0),(850,370,90,41),1,False)]
+        for p,votes,result in [(.36,[('7s',.51),('7s',.56)],'7s'),
+                               (.36,[('7s',.51),('9s',.56)],'9s'),
+                               (.95,[('7s',.90),('7s',.90)],'9s')]:
+            out=[('9s',p)]
+            _recheck_opponent_faces(img,boxes,out,old,Mock(return_value=votes))
+            self.assertEqual(out[0][0],result)
+
+    def test_post_chi_two_waits_preserve_only_the_raised_duplicate(self):
+        from vision import _retry_call_wait
+        from engine import INDEX
+        img=canvas()
+        img[1077:1082,1085:1241]=img[1077:1082,1321:1480]=(52,29,22)
+        for width in (1280,1640,2560):
+            self.assertIsNotNone(_wait_panel(cv2.resize(img,(width,round(width*1369/2560)))))
+        hand=parse('1134m4566s')
+        old=Board(hand=hand,kyoku=4,seat=1,left=15,indicators=['9p'],
+                  banned=[INDEX['7m'],INDEX['4m']])
+        old.rivers=[parse(x) for x in ('1s26z38p8s6z9m2s1s5z8m21z','7m627s3p8s6p67m47p654m',
+                                      '36z7m41z3p325z2m72s9s','4z98m6p9m4s7s2z78s4s9m1p')]
+        old.melds[0]=[parse('777z'),parse('567m')]
+        old._visual=True
+        old._prompt=False
+        old._raw_buttons={}
+        old._loose=[[],[],[],[]]
+        def boxes(b,slot):
+            return [('hand',(346+120*i,1176-60*(i==slot),116,182),t,.99)
+                    for i,t in enumerate(hand)]+[
+                    (0,(1038-6*(j//6)+80*(j%6),690+80*(j//6),78,82),t,.99)
+                    for j,t in enumerate(b.rivers[0])]
+        attach(img,img,0,old,boxes(old,-1))
+        current=deepcopy(old)
+        current.rivers[0]=current.rivers[0][:12]
+        current.banned=[]
+        def retry(b,slot=7):
+            return _retry_call_wait(img,img,0,b,old,boxes(b,slot))
+        self.assertFalse(retry(deepcopy(current)))
+        old._retry_slot=7
+        session=Session('四人东',Mock())
+        session.last=key(old,'6s')
+        session.post_call=deepcopy(old)
+        session.call_until=float('inf')
+        session._discard_board=old
+        self.assertIs(session.call_context(),session.post_call)
+        session.awaiting=('切6索',)
+        self.assertIs(session.call_context(),old)
+        session.stop()
+        self.assertIsNone(session.call_context())
+        for slot in (-1,3,6):self.assertFalse(retry(deepcopy(current),slot))
+        changed=deepcopy(current)
+        changed.left-=1
+        self.assertFalse(retry(changed))
+        self.assertTrue(retry(current))
+        self.assertEqual(current.rivers,old.rivers)
+        self.assertEqual(len(current._river_slots),12)
+        current.banned=old.banned
+        model=Mock()
+        model.read.return_value=current
+        for index in (6,7):
+            self.assertEqual(verify_discard(img,key(old,'6s'),current._hand_points[index],
+                                          model,old,post_call=old),index==7)
+
     def test_full_rail_pair_at_scaled_sizes_only(self):
         a = canvas()
         for w in (1280,1640,2560):

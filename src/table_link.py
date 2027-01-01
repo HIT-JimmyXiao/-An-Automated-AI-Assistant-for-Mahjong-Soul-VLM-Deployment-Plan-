@@ -13,6 +13,8 @@ TITLE_EN='Dedicated table  ·  RiichiDesk'
 TAP=0x8000+0x425
 ACK=0x4285
 PLACE=TAP+1
+SCROLL_DOWN=TAP+2
+SCROLL_UP=TAP+3
 CLOSING=ACK+1
 MUTEX=r'Local\RiichiDesk_Left_Table_v1'
 DUPLICATE=73
@@ -294,3 +296,11 @@ def send_local(hwnd,point,size):
     x,y=map(int,point);w,h=map(int,size)
     if not 0<x<w<=65535 or not 0<y<h<=65535:return False
     return _message(hwnd,TAP,(h<<16)|w,(y<<16)|x,400)==ACK
+
+
+def send_scroll(hwnd,point,size,direction):
+    """Drag in the ranked list only. Old hosts ignore these message IDs."""
+    x,y=map(int,point);w,h=map(int,size)
+    if direction not in (-1,1) or not 0<x<w<=65535 or not 0<y<h<=65535:return False
+    message=SCROLL_DOWN if direction==1 else SCROLL_UP
+    return _message(hwnd,message,(h<<16)|w,(y<<16)|x,400)==ACK

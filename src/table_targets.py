@@ -272,6 +272,18 @@ def _wait_panel(src):
     navy = (blue < 82) & (green < 55) & (red < 50) & (blue > red+14)
     rails = np.flatnonzero(gold[:,290:430].mean(axis=1) > .80)
     upper, lower = rails[rails < 150], rails[rails > 343]
+    # Two wait tiles and their counters can mask most of the lower
+    # rail. Require its centre, the complete upper span and both faces.
+    if len(upper)>=5 and len(lower)<2:
+        middle=np.flatnonzero(gold[350:370,330:390].mean(axis=1)>.92)+350
+        if (len(middle)>=2 and 120<=upper[0]<=130 and 128<=upper[-1]<=137
+                and 228<=middle[0]-upper[0]<=241
+                and gold[upper,175:550].mean()>.94
+                and navy[upper[-1]+1:upper[-1]+10,290:430].mean()>.48
+                and navy[middle[0]-10:middle[0],330:390].mean()>.35
+                and all(cv2.countNonZero(cv2.inRange(a[880:1015,x:x+98],
+                        (172,172,172),(255,255,255)))>5800 for x in (1155,1306))):
+            return (1056,720+upper[0],1504,720+middle[-1])
     if len(upper) < 3 or len(lower) < 2:
         return None
     top, bottom = upper[-1], lower[0]
@@ -369,7 +381,8 @@ def verify_discard(src,key,point,model,before=None,*,post_call=None,blocked=None
         return reject('hand')
     slots=[i for i,p in enumerate(b._hand_points)
            if max(abs(x-y) for x,y in zip(point,p))<=12]
-    if (len(slots)!=1 or '切'+title(b.hand[slots[0]])!=key[-1]
+    if (len(slots)!=1 or slots[0]!=getattr(b,'_covered_slot',slots[0])
+            or '切'+title(b.hand[slots[0]])!=key[-1]
             or INDEX[b.hand[slots[0]]] in b.banned or slots[0] in getattr(b,'_blocked_slots',())):
         return reject('slot')
     if post_call is not None and (b.hand!=post_call.hand or b.banned!=post_call.banned

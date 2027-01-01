@@ -106,11 +106,11 @@ DIGITS=np.array([[int(i) for i in v] for v in (
 '111111111111111111000000110000001110000001100000011000000011000000110000001110000',
 '001111100011111110111000110011000110011111110111000110110000011111000111011111110',
 '001111100011111110110000011110000011111000111001111111000000011011000110001111100')],np.uint8)
-def left_count(a):
+def left_count(a, *, chroma=65, light=98):
     digits=[]
     for l in (1270,1300):
         b,g,r=cv2.split(a[542:579,l:l+30])
-        mask=((cv2.subtract(b,r)>65)&(g>98)).astype('uint8')
+        mask=((cv2.subtract(b,r)>chroma)&(g>light)).astype('uint8')
         x,y,w,h=cv2.boundingRect(mask)
         if h<15 or h>32 or w<7:return -1
         sig=(cv2.resize(mask[y:y+h,x:x+w]*255,(9,9),interpolation=cv2.INTER_AREA)>95).flatten()
@@ -199,11 +199,11 @@ SEAT_GLYPHS = np.array([[int(c) for c in t] for t in (
     '000000000000000000000000000010110100000110111100001110111000001110110000000111110000000110110100000110110110001100111100000000000000000000000000',
 )], dtype=np.uint8)
 
-def read_center(a,b):
-    b.left=left_count(a)
+def read_center(a,b,*,chroma=65,dim=0):
+    b.left=left_count(a,chroma=chroma,light=98-dim)
     b.scores=read_scores(a)
     blue,green,red=cv2.split(a[492:537,1268:1296])
-    m=((cv2.subtract(blue,red)>65)&(green>95)).astype('uint8')
+    m=((cv2.subtract(blue,red)>chroma)&(green>95-dim)).astype('uint8')
     x,y,w,h=cv2.boundingRect(m)
     if h>=18 and w>5:
         sig=(cv2.resize(m[y:y+h,x:x+w]*255,(9,9),interpolation=cv2.INTER_AREA)>95).flatten()
@@ -227,7 +227,7 @@ def read_center(a,b):
         b.riichi[i]=float((a[y-dy:y+dy,x-dx:x+dx].min(2)>185).mean())>.29
     # East round glyph has a central vertical stroke across both halves.
     blue,green,red=cv2.split(a[495:531,1226:1269])
-    glyph=((cv2.subtract(blue,red)>65)&(green>90)).astype('uint8')
+    glyph=((cv2.subtract(blue,red)>chroma)&(green>90-dim)).astype('uint8')
     x,y,w,h=cv2.boundingRect(glyph)
     if w<18 or h<20:b.warnings.append('场风待校对')
     else:
@@ -237,6 +237,31 @@ def read_center(a,b):
         de=int(np.count_nonzero(s.flatten()!=east));ds=int(np.count_nonzero(s.flatten()!=south))
         if ds+4<de and ds<=22:b.round=1
         elif de>20 or de+4>=ds:b.warnings.append('场风待校对')
+
+def _recheck_call_center(a,b,expected):
+    """Compressed cyan digits can fade during a pending chi or pon.
+
+    Never infer an unseen wall count. Require two new pixel reads to agree
+    with the call and with every field that was already legible.
+    """
+    if (expected is None or not expected.banned or not own_turn(a)
+            or (b.left>=0 and b.kyoku and not b.warnings)
+            or b.seat!=expected.seat or b.honba!=expected.honba
+            or (b.left>=0 and b.left!=expected.left)
+            or (b.kyoku and b.kyoku!=expected.kyoku)
+            or set(b.warnings)-{'场风待校对'}
+            or ('场风待校对' not in b.warnings and b.round!=expected.round)):
+        return
+    for chroma, dim in ((25,15),(22,17)):
+        check=Board()
+        read_center(a,check,chroma=chroma,dim=dim)
+        if (check.warnings or check.left<0 or not check.kyoku or
+                (check.left,check.round,check.kyoku,check.seat)!=
+                (expected.left,expected.round,expected.kyoku,expected.seat)):
+            return
+    b.left,b.round,b.kyoku=check.left,check.round,check.kyoku
+    if '场风待校对' in b.warnings:b.warnings.remove('场风待校对')
+
 
 def regions(a,edge):
     blue,green,red=cv2.split(a)
@@ -264,7 +289,13 @@ def regions(a,edge):
             cuts.append(w)
             for l,r in zip(cuts,cuts[1:]):candidates.append((x+l,y,r-l,h,int(profile[l:r].sum())))
     for x,y,w,h,n in candidates:
-        if w<42 or h<32 or w>190 or h>224 or n<1250 or n/(w*h)<.34:continue
+        if w<42 or h<32 or w>190 or h>224 or n<1250:continue
+        if n/(w*h)<.34:
+            # A blue-highlighted side discard loses some edge pixels
+            # after scaling. Still require a complete, dense blue face.
+            if not (350<y<645 and (x+w<=1060 or x>=1485)
+                    and 78<=w<=112 and 38<=h<=70 and n/(w*h)>=.30
+                    and cv2.countNonZero(lit[y:y+h,x:x+w])>.29*w*h):continue
         cx=x+w/2;cy=y+h/2;d=abs(cx-1280);xx=cx-edge
         area=None;rot=0;side=False
         if 1090<=y<=1209 and 87<=w<=137 and 140<=h<=211 and 165<cx<2330:
@@ -312,7 +343,12 @@ def _dim_after_call(a,b,regs,expected):
         return []
     band=a[1150:1369]
     low=band.min(axis=2);high=band.max(axis=2)
-    mask=((low>=100)&(high<173)&(high-low<27)).astype(np.uint8)
+    # At half scale the grey bevel can merge the dim slot with adjacent
+    # tiles. The retry has a known hand layout, so isolate its neutral face.
+    if getattr(expected,'_retry_slot',None) is not None:
+        mask=((low>=104)&(high<164)&(high-low<18)).astype(np.uint8)
+    else:
+        mask=((low>=100)&(high<173)&(high-low<27)).astype(np.uint8)
     dim=[]
     for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:].tolist():
         cx=x+w/2
@@ -337,6 +373,54 @@ def _post_call_matches(b,expected):
             and b.indicators==expected.indicators and b.rivers==expected.rivers
             and (b.round,b.kyoku,b.honba,b.seat,b.left)==
                 (expected.round,expected.kyoku,expected.honba,expected.seat,expected.left))
+
+
+def _recheck_opponent_faces(a,regs,results,expected,predict):
+    """Re-read uncertain, conflicting river tiles using two padded views."""
+    if getattr(expected,'_retry_slot',None) is None:return
+    candidates=[]
+    crops=[]
+    for side in (1,2,3):
+        indices=sorted((i for i,v in enumerate(regs) if v[0]==side),key=lambda i:regs[i][1])
+        if len(indices)!=len(expected.rivers[side]):continue
+        for i,old in zip(indices,expected.rivers[side]):
+            tile,p=results[i]
+            if p>=(.78 if side==2 else .58) or tile==old:continue
+            x,y,w,h=regs[i][2]
+            face=a[y-1:y+h+1,x-1:x+w+1]
+            candidates.append((i,old))
+            crops.extend((np.rot90(face),np.rot90(face,-1)))
+    if not crops or len(crops)>4:return
+    votes=predict(crops)
+    for j,(i,old) in enumerate(candidates):
+        (u,p),(v,q)=votes[2*j:2*j+2]
+        # Both crosswise readings of a foreshortened opposite tile
+        # must independently support the earlier full-frame detection.
+        reliable=(min(p,q)>=.60 if regs[i][0]==2 else
+                  min(p,q)>.45 and max(p,q)>results[i][1]+.10)
+        if u==v==old and reliable:
+            results[i]=(u,min(p,q))
+
+
+def _retry_call_wait(src,a,edge,b,expected,details):
+    """Verify a partly hidden river before applying the post-call ban.
+
+    Recovery is scoped to the same raised tile, never a new decision. Keep
+    the raw visible slots so the final dispatch can audit them again.
+    """
+    from table_targets import _covered_wait
+    slot=getattr(expected,'_retry_slot',None)
+    if (slot is None or not 0<=slot<len(b.hand) or not expected.banned
+            or not getattr(expected,'_hand_points',()) or b._raw_buttons
+            or (b.round,b.kyoku,b.honba,b.seat,b.left)!=
+               (expected.round,expected.kyoku,expected.honba,expected.seat,expected.left)):
+        return False
+    attach(src,a,edge,b,details)
+    if not b._hand_points or not _covered_wait(src,expected,b,slot):
+        return False
+    b.rivers[0]=list(expected.rivers[0])
+    b._covered_slot=slot
+    return _post_call_matches(b,expected)
 
 
 def map_label(x):
@@ -431,6 +515,7 @@ class Model:
         # Web client letterboxes the 16:9 HUD while the camera remains centered.
         hud=max(edge,63) if web else edge
         b=Board();b._visual=True;read_center(a,b);read_counters(a,hud,b)
+        if post_call is not None:_recheck_call_center(a,b,post_call)
         regs=regions(a,hud)
         dim=_dim_after_call(a,b,regs,post_call)
         regs.extend(dim)
@@ -454,6 +539,7 @@ class Model:
             for j,(t,p) in zip(dubious,alt):
                 old,confidence=results[j]
                 if p>confidence and (t==old or p>confidence+.16):results[j]=(t,p)
+        if dim:_recheck_opponent_faces(a,regs,results,post_call,self.predict)
         buckets={};self.details=[]
         for (area,order,box,rot,side),(t,p) in zip(regs,results):
             self.details.append((area,box,t,round(p,3)))
@@ -482,7 +568,8 @@ class Model:
             if (not b.indicators and b.left>=68) or any(gap>188 for gap in gaps) or not (b._loose[0] or b.melds[0] or any(r[0]=='m0' for r in regs) or (len(b.hand)<=11 and hand_boxes and abs(hand_boxes[0]-346-edge)<75 and b.indicators and 0<=b.left<68)):
                 b.warnings.append('手牌有遮挡，等待动画结束')
         find_prompt(a,b,regs)
-        if post_call is not None and post_call.banned and _post_call_matches(b,post_call):
+        if post_call is not None and post_call.banned and (_post_call_matches(b,post_call)
+                or (dim and _retry_call_wait(src,a,edge,b,post_call,self.details))):
             b.banned=list(post_call.banned)
             b._blocked_slots=frozenset(i for i,t in enumerate(b.hand) if INDEX[t] in b.banned)
         elif dim:

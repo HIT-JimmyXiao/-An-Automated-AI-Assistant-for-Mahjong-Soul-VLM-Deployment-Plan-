@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (QApplication,QDialog,QWidget,QHBoxLayout,QVBoxLayou
     QGridLayout,QCheckBox,QLineEdit,QSpinBox,QFileDialog,QTextBrowser,QShortcut)
 from i18n import choose,is_en,set_language
 from ui_text import ui,QLabel,QPushButton,QComboBox
+from play_cycle import PlayClock, INTERVALS, OPTIONS, ROOMS, REST_SECONDS
 from game_text import translate
 from PyQt5.QtGui import QIcon,QPixmap,QPainter,QColor,QFont,QKeySequence
 from PyQt5.QtCore import Qt,QTimer,QSize,QRectF,QThread,QSettings
@@ -132,6 +133,10 @@ class Window(QWidget):
         self.heartbeat_epoch=0
         self.next_watch_check=0.
         self.restarting=False
+        self.resting=False
+        self.break_until=None
+        hours=QSettings('RiichiDesk','Desktop').value('break_hours',6)
+        self.play_clock=PlayClock(next((h for h in INTERVALS if str(h)==str(hours)),6))
         self.resume_background=False
         self.writer=Writer(folder);self.reader=Reader(cpu);self.reader.result.connect(self.on_result)
         self.tag=-1;self.src='暂停';self.data=None;self.b=None;self.rep=None;self.closing=False
@@ -170,11 +175,20 @@ class Window(QWidget):
         self.footer.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         self.footer.setStyleSheet('color:#8fa8bd;font-size:11px;')
         foot.addWidget(self.footer,1)
+        self.break_note=QLabel('定时休息')
+        self.break_note.setStyleSheet('color:#83d8bd;font-size:12px;')
+        self.break_box=QComboBox()
+        self.break_box.addItems(['每 6 小时休息 1 小时','每 8 小时休息 1 小时','关闭定时休息'])
+        self.break_box.setToolTip('仅累计自动对局时间。到时打完本场，关闭牌桌和读牌台，1 小时后自动恢复。休息期间按 F8 取消恢复。')
+        self.break_box.setCurrentIndex(INTERVALS.index(self.play_clock.hours))
+        self.break_box.currentIndexChanged.connect(self.change_break)
+        self.break_box.activated.connect(lambda i: QSettings('RiichiDesk','Desktop').setValue('break_hours',INTERVALS[i]))
+        foot.addWidget(self.break_note);foot.addWidget(self.break_box)
         files=button('查看牌表文件',self.openfiles,'打开当前快照目录和 34 种牌的 CSV 表')
         files.setStyleSheet('border:0;color:#83d8bd;background:transparent;font-size:12px;padding:1px 2px;');foot.addWidget(files)
         ops=QHBoxLayout();ops.setSpacing(9);body.addLayout(ops)
-        self.room=QComboBox();self.room.addItems(['银之间 · 四人东','银之间 · 四人南',
-                                                '铜之间 · 四人东','铜之间 · 四人南'])
+        self.room=QComboBox();self.room.addItems([r+' · '+m for r,m in OPTIONS])
+        self.room.setToolTip('连续 3 次进场失败后逐级降房。金、玉、王座仅支持四人东。')
         self.adopt_btn=button('接管当前房间',self.adopt_room,'切换至当前房间并继续自动对局，保留本场结束后停止设置。')
         self.adopt_btn.hide()
         self.auto_btn=button('自动打麻将',self.toggle_auto,'仅向独立牌桌内部发送点击，按 F8 停止。Steam 窗口只读。使用违规辅助有账号处罚风险。')
@@ -223,6 +237,7 @@ class Window(QWidget):
         self.language.setText(choose('English','中文'))
         for cls in (QLabel,QPushButton,QComboBox):
             for item in self.findChildren(cls):item.retranslate()
+        self.update_break_note()
         self.update_style_tip()
         # Redraw and refresh exports without resubmitting a hand or restarting autoplay.
         self.panel.update()
@@ -315,16 +330,44 @@ class Window(QWidget):
         if not prior or prior.stopped.is_set() or not prior.lobby.mismatch:return
         title=prior.lobby.seen_title
         if title!=self.adopt_btn.property('tableTitle') or prior.target!=table_id():return
-        choice=self.room.findData(title[:3]+' · '+title[3:])
+        choice=self.room.findData(title[:-3]+' · '+title[-3:])
         if choice<0:return
         self.room.setCurrentIndex(choice)
         self.begin_auto(prior.target,finish_after=prior.finish_after.is_set())
         self.poll_auto()
     def toggle_finish(self,checked):
         # Do not restart the reader or discard an in-progress call or riichi.
+        if checked:self.play_clock.pending=False
         if self.guard and checked:self.guard.cancel()
         if self.auto:self.auto.set_finish_after(checked)
         self.poll_auto()
+    def change_break(self,index):
+        clock=self.play_clock
+        clock.hours=INTERVALS[index]
+        if clock.pending and not clock.due:
+            clock.pending=False
+            if self.auto:self.auto.set_finish_after(False)
+        if not clock.hours:clock.reset()
+        self.update_break_note()
+        self.poll_auto()
+    def update_break_note(self):
+        clock=self.play_clock
+        label='定时休息'
+        if clock.pending:label='本场后休息'
+        elif self.auto and clock.hours and not self.auto.finish_after.is_set():
+            label='距休息 '+clock.remaining()
+        if self.break_note.text()!=ui(label):self.break_note.setText(label)
+    def start_break(self):
+        from table_link import table_id,parked
+        session=self.auto
+        if (self.guard and session.target and session.target==table_id()
+                and self.guard.start_break(session.target,session.lobby.room,session.lobby.mode,
+                                           self.reader.cpu,parked(),is_en())):
+            self.resting=self.restarting=True
+            self.break_until=time.time()+REST_SECONDS
+            self.close()
+        else:
+            self.transition('实时',reason='休息计时器未启动，自动已停止')
     def arm_guard(self,ident):
         if not self.guard:return
         from table_link import parked
@@ -342,11 +385,6 @@ class Window(QWidget):
             if g.token:g.cancel()
             return False
         if not (session or self.start_when_ready):return False
-        if session and session.lobby.room=='铜之间' and session.room_switch.switched:
-            selected=self.room.findData('铜之间 · '+session.lobby.mode)
-            if selected>=0 and self.room.currentIndex()!=selected:
-                self.room.setCurrentIndex(selected)
-                self.arm_guard(session.target)
         if not g.token:self.arm_guard(session.target if session else None)
         verified=session.log.last_verified if session and session.log else ''
         if time.monotonic()>=self.next_watch_check:
@@ -374,28 +412,46 @@ class Window(QWidget):
         import ctypes
         if ctypes.windll.user32.GetAsyncKeyState(0x77)&0x8000:
             self.transition('实时');return
-        if self.auto and self.auto.finished.is_set():
-            self.transition('实时',reason=self.auto.status)
-            return
+        session=self.auto
+        if session:
+            if getattr(session.room_switch,'blocked',False):
+                self.transition('实时',reason=session.room_switch.reason)
+                return
+            if session.finished.is_set():
+                if self.play_clock.pending and session.finish_after.is_set():self.start_break()
+                else:self.transition('实时',reason=session.status)
+                return
+            if session.room_switch.switched:
+                selected=self.room.findData(session.lobby.room+' · '+session.lobby.mode)
+                if selected>=0 and self.room.currentIndex()!=selected:
+                    self.room.setCurrentIndex(selected)
+                    if self.guard:self.guard.cancel()
+            clock=self.play_clock
+            clock.observe(session,time.monotonic())
+            if (clock.due and not session.finish_after.is_set() and not session.stopped.is_set()
+                    and session.set_finish_after(True)):
+                clock.pending=True
+            self.update_break_note()
         if self.check_guard():return
         if not self.auto:
             self.publish_auto()
             return
         armed=self.auto.finish_after.is_set()
-        self.finish_btn.setChecked(armed)
-        self.finish_btn.setText('取消预约' if armed else '本场结束后停止')
+        manual=armed and not self.play_clock.pending
+        self.finish_btn.setChecked(manual)
+        self.finish_btn.setText('取消预约' if manual else '本场结束后停止')
         if self.auto.confirmations!=self._progress_changes:
             self._progress_changes=self.auto.confirmations
             self.note_progress()
             self._last_action=self._progress_time
         self._stalled=time.monotonic()-self._progress_at>=90
         seen=self.auto.lobby.seen_title
-        can_adopt=bool(self.auto.lobby.mismatch and seen in ('铜之间四人东','铜之间四人南','银之间四人东','银之间四人南'))
+        can_adopt=bool(self.auto.lobby.mismatch and seen and (seen[:-3],seen[-3:]) in OPTIONS)
         if self.adopt_btn.property('tableTitle')!=seen:
             self.adopt_btn.setProperty('tableTitle',seen)
             if can_adopt:self.adopt_btn.setText('接管'+seen)
         self.adopt_btn.setVisible(can_adopt)
-        msg=('本场后停' if armed else '自动中')+'  ·  '+self.auto.status
+        msg=('本场后休息' if self.play_clock.pending else '本场后停' if armed else '自动中')+'  ·  '+self.auto.status
         if self.auto.lobby.mismatch:msg=self.auto.lobby.mismatch
         elif self._stalled:msg='90 秒未见进展 · '+msg
         counts=choose(f'发送 {self.auto.count} / 画面变化 {self.auto.confirmations}',
@@ -415,6 +471,8 @@ class Window(QWidget):
         import json
         session=self.auto
         state=dict(enabled=bool(session), mode=session.lobby.mode if session else '',
+                   break_hours=self.play_clock.hours,play_seconds=int(self.play_clock.seconds),
+                   break_pending=self.play_clock.pending,resting=self.resting,break_until=self.break_until,
                    sent=session.count if session else 0,changes=session.confirmations if session else 0,
                    finish_after=bool(session and session.finish_after.is_set()),
                    status=session.status if session else self.stop_reason or '已关闭',last=session.last_feedback if session else '')
@@ -425,7 +483,7 @@ class Window(QWidget):
             allowed=bool(self.guard.token and not self.closing and not self.restarting
                          and (self.start_when_ready or (session and not session.stopped.is_set()
                              and not session.finish_after.is_set() and not session.finished.is_set())))
-            if self.start_when_ready and not session:
+            if (self.start_when_ready or self.restarting) and not session:
                 state['room'],state['mode']=self.room.currentData().split(' · ')
             state.update(panel_pid=os.getpid(),panel_created=self.panel_created,logon_id=self.logon_id,
                          heartbeat_epoch=self.heartbeat_epoch,verified_progress_epoch=self.guard.progress_epoch,
@@ -437,13 +495,18 @@ class Window(QWidget):
                          watchdog_deadline=self.guard_time() if active else None)
         if session:
             state.update(room=session.lobby.room,seen_title=session.lobby.seen_title,
-                         bronze_fallback=session.room_switch.switched,menu_step=session.menu_step,
+                         bronze_fallback=session.room_switch.switched and session.lobby.room=='铜之间',
+                         room_failures=getattr(session.room_switch,'failures',0),menu_step=session.menu_step,
                          menu_sent_at=session.menu_sent_at,menu_attempt=session.menu_attempt,
                          room_mismatch=bool(session.lobby.mismatch),room_verified=session.lobby.confirmed,
                          last_board_change=self._last_board_change,last_action_change=self._last_action,
                          last_verified_discard=session.log.last_verified if session.log else '',
                          last_progress=self._progress_time,stalled=self._stalled,
                          recovery_changes=session.recoveries,last_recovery=session.last_recovery)
+        if self.resting:
+            state.update(enabled=False,resume_allowed=False,watchdog=False,watchdog_waiting=False,
+                         restarting=False,break_pending=False,play_seconds=0,watchdog_deadline=None,
+                         status='休息中 · 按 F8 取消恢复')
         if self.auto_signature==state:return
         try:
             self.writer.put('自动状态.json',json.dumps(dict(time=time.strftime('%Y-%m-%d %H:%M:%S'),**state),ensure_ascii=False,indent=2))
@@ -454,6 +517,8 @@ class Window(QWidget):
         if self.auto:self.auto.stop()
         self.start_when_ready=False;self.host_missing_since=None;self.stop_reason=reason
         self.auto=auto
+        if not auto:self.play_clock.reset()
+        self.update_break_note()
         if auto and not auto.finish_after.is_set():self.arm_guard(auto.target)
         self.adopt_btn.hide()
         self._progress_changes=0
@@ -679,13 +744,15 @@ def main():
     arg.add_argument('--cpu',action='store_true',help='CPU only / 仅使用 CPU')
     arg.add_argument('--resume',help=argparse.SUPPRESS)
     arg.add_argument('--background',action='store_true',help=argparse.SUPPRESS)
-    arg.add_argument('--room',choices=('silver','bronze'),default='silver',
+    arg.add_argument('--room',choices=tuple(ROOMS.values()),default='silver',
                      help='Target ranked room / 目标段位房间')
     group=arg.add_mutually_exclusive_group();group.add_argument('--image');group.add_argument('--demo',action='store_true')
     group.add_argument('--paused',action='store_true')
     group.add_argument('--auto-east',action='store_true',help='Enable East autoplay / 四人东自动')
     group.add_argument('--auto-south',action='store_true',help='Enable South autoplay / 四人南自动')
     cfg=arg.parse_args()
+    choice=(next(k for k,v in ROOMS.items() if v==cfg.room),'四人南' if cfg.auto_south else '四人东')
+    if choice not in OPTIONS:arg.error('This room supports East only / 本房间仅支持四人东')
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling,True)
     app=QApplication([sys.argv[0]]);app.setStyle('Fusion');app.setStyleSheet(CSS)
     saved=QSettings('RiichiDesk','Desktop').value('language','zh')
@@ -695,13 +762,18 @@ def main():
     handle=panel_lock(resume=bool(cfg.resume))
     if not handle:return 0
     if cfg.resume and not authorized(page,cfg.resume):return 0
+    if cfg.resume:
+        from watch_check import snapshot
+        previous=snapshot()
     win=Window(cpu=cfg.cpu,guard=Guard(page))
     if cfg.resume:
+        win.play_clock.restore(previous)
+        win.break_box.setCurrentIndex(INTERVALS.index(win.play_clock.hours))
         win.setAttribute(Qt.WA_ShowWithoutActivating)
         win.resume_background=cfg.background
     win.show()
     if cfg.auto_east or cfg.auto_south:
-        win.room.setCurrentIndex(2*int(cfg.room=='bronze')+int(cfg.auto_south))
+        win.room.setCurrentIndex(OPTIONS.index(choice))
         win.toggle_auto(resume=bool(cfg.resume))
     elif cfg.demo:win.sample()
     elif cfg.image:win.transition('截图',str(Path(cfg.image).resolve()))

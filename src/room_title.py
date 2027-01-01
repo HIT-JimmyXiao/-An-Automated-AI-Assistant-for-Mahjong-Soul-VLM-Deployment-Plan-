@@ -50,6 +50,35 @@ def _first_letter(img):
     return room if best >= .86 and best-other >= .14 else ''
 
 
+def _advanced_title(img,ocr):
+    """Gold, Jade and Throne must agree across two full table-title crops."""
+    from lobby import _norm, ROOM_TIERS
+    patch=_crop(img,274,168,28)
+    b,g,r=cv2.split(patch.astype(np.int16))
+    if ((r>45)&(g>30)&(r-b>20)&(g-b>8)).mean()<.04:return _UNKNOWN
+    # 王座之間 has one extra character. Neither 之間 nor the game type
+    # alone identifies a room, even if the client just selected that room.
+    normal=_crop(img,274,149,26)
+    high=cv2.cvtColor(_contrast(patch),cv2.COLOR_GRAY2BGR)
+    crops=[normal,patch,high]
+    lines,_=ocr.text_rec(crops)
+    if not lines or len(lines)!=len(crops):return _UNKNOWN
+    valid={room+'四人东' for room in ROOM_TIERS[2:]}
+    hits=[]
+    for raw,score in lines:
+        word=_norm(raw)
+        if any(v in word for v in ('三人','四人南','友人场','比赛场',*ROOM_TIERS[:2])):
+            return _UNKNOWN
+        if word in valid and .85<=score<=1.:
+            hits.append((word,float(score)))
+    if len(hits)<2 or len({t for t,_ in hits})!=1:return _UNKNOWN
+    name,confidence=max(hits,key=lambda pair:pair[1])
+    if confidence<.93 or any(room in _norm(t) and room not in name
+                             for t,_ in lines for room in ROOM_TIERS):
+        return _UNKNOWN
+    return name,confidence
+
+
 def read_title(img, ocr):
     """Return normalized title and OCR score, or ('', 0.) on disagreement."""
     from lobby import _norm
@@ -59,7 +88,7 @@ def read_title(img, ocr):
         return _UNKNOWN
     room = _first_letter(img)
     if not room:
-        return _UNKNOWN
+        return _advanced_title(img,ocr)
     # The recognizer often drops 銅, or reads it as 鋼. Neither reading
     # identifies a room. The suffix must independently specify the mode.
     tail = _crop(img, 298, 124, 26)

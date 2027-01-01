@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import stall_guard as sg
+from stall_guard import launch as _launch
 
 
 PANEL = (41, 100.)
@@ -102,6 +103,60 @@ class StallGuardTests(unittest.TestCase):
         self.launch.reset_mock()
         self.process.reset_mock()
         return token
+
+    def test_new_worker_owns_page_before_parent_can_exit(self):
+        from contextlib import nullcontext
+        data=bytearray(1)
+        self.patch(sg,'_ready',Mock(return_value=nullcontext(data)))
+        worker=Mock()
+        worker.poll.return_value=None
+        self.patch(sg,'subprocess',SimpleNamespace(Popen=Mock(return_value=worker),CREATE_NO_WINDOW=0))
+        def acknowledge():
+            if self.sleep_count==4:data[0]=1
+        self.on_sleep=acknowledge
+        self.assertIs(_launch(sg.PANEL,'key','--rest'),worker)
+        self.assertEqual(self.sleep_count,4)
+        data[0]=0
+        worker.poll.return_value=2
+        with self.assertRaises(OSError):_launch(sg.PANEL,'key','--rest')
+
+    def test_rest_after_both_closes_then_one_relaunch(self):
+        self.assertTrue(self.guard.start_break(TABLE,'王座之间','四人东',False,True,True))
+        token=self.guard.token
+        self.assertEqual(self.launch.call_args.args[-1],'--rest')
+        self.launch.reset_mock()
+        status=self.patch(sg,'_rest_status',Mock())
+        def close(pid, created, script, allowed, hwnd=0):
+            self.assertTrue(allowed())
+            self.now+=2
+            if hwnd:self.table.table_id.return_value=None
+            return True
+        stops=self.patch(sg,'stop_bound',Mock(side_effect=close))
+        def accelerate():
+            if self.launch.called:self.guard.cancel()
+            elif self.now<4500:self.now+=3599
+        self.on_sleep=accelerate
+        sg.supervise(self.page,token,PANEL,TABLE,'throne','east',False,rest=True)
+        self.assertGreaterEqual(self.now,4604.)
+        self.assertEqual(stops.call_count,2)
+        status.assert_called_once()
+        self.launch.assert_called_once_with(sg.PANEL,'--auto-east','--room','throne',
+                                            '--lang','en','--resume',token.hex(),'--background')
+
+    def test_cancel_rest_on_f8_manual_open_or_replacement(self):
+        self.patch(sg,'_rest_status',Mock())
+        for event in ['key','table','panel']:
+            self.keys.return_value=0
+            self.table.table_id.return_value=None
+            token=self.arm()
+            self.launch.reset_mock()
+            def interrupt():
+                if event=='key':self.keys.return_value=0x8000
+                elif event=='table':self.table.table_id.return_value=TABLE
+                else:self.guard.cancel()
+            self.on_sleep=interrupt
+            self.assertFalse(sg.wait_break(self.page,token,PANEL,False,False))
+            self.launch.assert_not_called()
 
     def test_threshold_and_new_verified_discard_at_deadline(self):
         token = self.arm()

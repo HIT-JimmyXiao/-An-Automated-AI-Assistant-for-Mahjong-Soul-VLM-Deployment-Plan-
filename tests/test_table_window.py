@@ -1,7 +1,7 @@
 """Exercise the Qt host with an offscreen, entirely local HTML button."""
 import sys,time
 from table_window import Table,QApplication,QWebEngineProfile,QTimer,Qt,C,W
-from table_link import send_local
+from table_link import send_local, send_scroll
 from PyQt5 import sip
 
 
@@ -42,6 +42,23 @@ def verify():
             if t.title()=='accepted' and not t.busy:break
         print('Result:',t.title(),flush=True)
         assert t.title()=='accepted'
+        t.setHtml("""<title>before drag</title><script>
+            let start=0;
+            document.onmousedown=e=>{start=e.clientY};
+            document.onmouseup=e=>{document.title=(start-e.clientY>80?'down':e.clientY-start>80?'up':'tap')};
+        </script>""")
+        for _ in range(50):
+            pump(.05)
+            if t.title()=='before drag':break
+        assert not send_scroll(handle,(700,405),size,0)
+        assert not send_scroll(handle,(700,405),(size[0]-1,size[1]),1)
+        for direction,y,expected in ((1,405,'down'),(-1,250,'up')):
+            assert send_scroll(handle,(700,y),size,direction)
+            assert not send_local(handle,(145,92),size)
+            for _ in range(50):
+                pump(.05)
+                if t.title()==expected and not t.busy:break
+            assert t.title()==expected and not t.busy
     finally:
         t.close();sip.delete(t);sip.delete(profile)
 

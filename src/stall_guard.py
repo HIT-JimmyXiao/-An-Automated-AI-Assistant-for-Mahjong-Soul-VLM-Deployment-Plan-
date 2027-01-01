@@ -17,7 +17,8 @@ import json
 import zlib
 
 import psutil
-from paths import ROOT, SRC
+from paths import LIVE, ROOT, SRC
+from play_cycle import ROOMS, MODES, OPTIONS, REST_SECONDS
 
 TIMEOUT = 30 * 60
 GRACE = 15
@@ -49,10 +50,28 @@ def channel():
     return mmap.mmap(-1, _RECORD.size, tagname=name)
 
 
+def _ready(token):
+    return mmap.mmap(-1, 1, tagname='Local\\RiichiDesk_RestReady_'+token)
+
+
 def launch(script, *args):
     exe = Path(sys.executable).with_name('pythonw.exe')
-    return subprocess.Popen([str(exe), '-B', '-s', str(script), *map(str, args)],
-                            cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+    def spawn():
+        return subprocess.Popen([str(exe), '-B', '-s', str(script), *map(str, args)],
+                                cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+    if not args or args[-1]!='--rest':
+        return spawn()
+    # The panel can exit faster than Python starts the new timer. Keep the
+    # last handle to the generation alive until the worker holds its own.
+    with _ready(args[0]) as ready:
+        worker=spawn()
+        deadline=time.monotonic()+5
+        while not ready[0]:
+            if (worker.poll() is not None or time.monotonic()>=deadline or
+                    ctypes.windll.user32.GetAsyncKeyState(0x77)&0x8000):
+                raise OSError('Break timer did not take ownership')
+            time.sleep(.015)
+        return worker
 
 
 class Guard:
@@ -71,15 +90,29 @@ class Guard:
         self.riichi_left = {}
         self.retry_at = 0
 
-    def arm(self, target, room, mode, cpu, background, english):
+    def arm(self, target, room, mode, cpu, background, english, *, rest=False):
+        if (room, mode) not in OPTIONS:
+            raise ValueError('unsupported ranked room or mode')
         self.cancel()
+        self.rest = rest
         self.deadline = time.monotonic() + TIMEOUT
         self.progress_epoch = wall_clock()
         self.background, self.english = background, english
         self.args = (os.getpid(), psutil.Process().create_time(), *(target or (0, 0, 0)),
-                     'bronze' if room == '铜之间' else 'silver',
-                     'south' if mode == '四人南' else 'east', int(cpu))
+                     ROOMS[room], MODES[mode], int(cpu))
         self._spawn()
+
+    def start_break(self, target, room, mode, cpu, background, english):
+        """Transfer this confirmed match boundary to a single local timer."""
+        if not target:
+            return False
+        self.arm(target, room, mode, cpu, background, english, rest=True)
+        if self.worker is None or self.worker.poll() is not None:
+            self.cancel()
+            return False
+        self.deadline = time.monotonic()
+        self.release()
+        return True
 
     def _publish(self, released=False):
         self.page[:] = _RECORD.pack(self.token, self.deadline, released,
@@ -89,7 +122,8 @@ class Guard:
         self.token = os.urandom(16)
         self._publish()
         try:
-            self.worker = launch(Path(__file__).resolve(), self.token.hex(), *self.args)
+            extra = ('--rest',) if self.rest else ()
+            self.worker = launch(Path(__file__).resolve(), self.token.hex(), *self.args, *extra)
         except OSError:
             self.worker = None
         self.retry_at = time.monotonic() + 10
@@ -181,7 +215,51 @@ def resume_args(room, mode, cpu, background, english, token):
     return args
 
 
-def supervise(page, token, panel, target, room, mode, cpu):
+def _rest_status(page, token, panel, until):
+    """Publish a passive status for the periodic checker, never a startup flag."""
+    path = LIVE / '自动状态.json'
+    try:
+        status = json.loads(path.read_text(encoding='utf-8-sig'))
+        if (not isinstance(status, dict) or not status.get('resting')
+                or (status.get('panel_pid'), status.get('panel_created')) != panel
+                or status.get('enabled') or _RECORD.unpack(page[:])[0] != token):
+            return
+        status.update(time=time.strftime('%Y-%m-%d %H:%M:%S'), resting=bool(until),
+                      break_until=until, resume_allowed=False, restarting=False,
+                      status='休息中 · 按 F8 取消恢复' if until else '休息后自动恢复已取消')
+        tmp = path.with_suffix('.%d.tmp' % os.getpid())
+        tmp.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding='utf-8')
+        if _RECORD.unpack(page[:])[0] == token:
+            os.replace(tmp, path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def wait_break(page, token, panel, background, english):
+    """Start the hour only after both windows and the profile lock are gone."""
+    import table_link
+    wake = time.monotonic() + REST_SECONDS
+    if _RECORD.unpack(page[:])[0] != token:
+        return False
+    page[:] = _RECORD.pack(token, wake, True, background, english)
+    _rest_status(page, token, panel, wall_clock() + REST_SECONDS)
+    next_probe = 0.
+    while _RECORD.unpack(page[:])[0] == token:
+        now = time.monotonic()
+        stop = bool(ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000)
+        if now >= next_probe or now >= wake:
+            stop = stop or bool(table_link.table_id()) or table_link._host_exists()
+            next_probe = now + 1.
+        if stop:
+            _rest_status(page, token, panel, None)
+            return False
+        if now >= wake:
+            return True
+        time.sleep(min(.1, wake-now))
+    return False
+
+
+def supervise(page, token, panel, target, room, mode, cpu, *, rest=False):
     import table_link
 
     def read():
@@ -200,6 +278,8 @@ def supervise(page, token, panel, target, room, mode, cpu):
             return STOP_KEY
         # A healthy GUI initiates the handoff after polling stop and progress.
         # An unresponsive GUI or crashed reader cannot disable this timer.
+        if rest and not released and time.monotonic() >= deadline:
+            return
         if time.monotonic() >= deadline + (0 if released else GRACE):
             break
         time.sleep(.1)
@@ -221,6 +301,11 @@ def supervise(page, token, panel, target, room, mode, cpu):
     if not valid() or table_link.table_id():
         return
     _, _, _, background, english = read()
+    if rest:
+        if not wait_break(page, token, panel, background, english):
+            return
+        if not valid() or table_link.table_id() or table_link._host_exists():
+            return
     new = launch(PANEL, *resume_args(room, mode, cpu, background, english, token))
     # Hold the page until the replacement consumes this exact generation.
     end = time.monotonic() + 45
@@ -235,8 +320,13 @@ def authorized(page, value):
 
 
 if __name__ == '__main__':
-    token, pid, created, hwnd, host, born, room, mode, cpu = sys.argv[1:]
+    token, pid, created, hwnd, host, born, room, mode, cpu, *flags = sys.argv[1:]
+    if flags not in ([], ['--rest']):
+        raise SystemExit(2)
     target = (int(hwnd), int(host), float(born)) if int(hwnd) else None
     with channel() as page:
+        if flags:
+            if _RECORD.unpack(page[:])[0].hex()!=token:sys.exit(2)
+            with _ready(token) as ready:ready[0]=1
         sys.exit(supervise(page, bytes.fromhex(token), (int(pid), float(created)), target,
-                           room, mode, bool(int(cpu))))
+                           room, mode, bool(int(cpu)), rest=bool(flags)))

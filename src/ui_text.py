@@ -70,6 +70,28 @@ EN = {
     "查看牌表文件": "Open output folder",
     "打开当前快照目录和 34 种牌的 CSV 表": "Open the snapshot and tile inventory folder.",
     "银之间 · 四人东": "Silver · East",
+    "定时休息": "Breaks",
+    "每 6 小时休息 1 小时": "1 h off every 6 h",
+    "每 8 小时休息 1 小时": "1 h off every 8 h",
+    "关闭定时休息": "Breaks off",
+    "距休息 ": "Break in ",
+    "本场后休息": "Break after match",
+    "休息计时器未启动，自动已停止": "Break timer unavailable. Autoplay stopped.",
+    "仅累计自动对局时间。到时打完本场，关闭牌桌和读牌台，1 小时后自动恢复。休息期间按 F8 取消恢复。":
+        "Only active autoplay counts. Finish this match, close both windows and return after 1 hour. Press F8 during the break to cancel automatic return.",
+    "连续 3 次进场失败后逐级降房。金、玉、王座仅支持四人东。":
+        "Step down one tier after 3 failed entries. Gold, Jade and Throne offer four-player East only.",
+    "铜之间暂不可用，已暂停匹配": "Bronze unavailable, matchmaking paused",
+    "进场失败，改选": "Entry failed, switching to ",
+    "进场失败，准备重试": "Entry failed, retrying",
+    "返回段位场": "Back to Ranked",
+    "关闭入场提示": "Dismiss entry notice",
+    "段位不符 · 返回段位场": "Rank not eligible · Back to Ranked",
+    "返回大厅": "Back to lobby",
+    "取消再匹配": "Cancel rematch",
+    "向下滚动房间列表": "Scroll down the room list",
+    "向上滚动房间列表": "Scroll up the room list",
+    " · 改选": " · Switch to ",
     "银之间 · 四人南": "Silver · South",
     "铜之间 · 四人东": "Bronze · East",
     "铜之间 · 四人南": "Bronze · South",
@@ -287,6 +309,13 @@ EN = {
     "赤五重复，请校对": "Duplicate red five",
     "可见超过四张：": "More than four visible copies of ",
 }
+
+for _name, _en in [('金之间','Gold'),('玉之间','Jade'),('王座之间','Throne')]:
+    EN.update({_name+' · 四人东':_en+' · East', _name:_en+' ',
+               '接管'+_name+'四人东':'Use '+_en+' · East',
+               '等待识别'+_name:'Looking for '+_en, '等待确认'+_name:'Verifying '+_en,
+               '选择'+_name:'Select '+_en, '当前'+_name:'Current '+_en+' ',
+               '已选'+_name:'Selected '+_en+' '})
 
 # Only whole phrases can occur inside status messages. Keep tile names
 # and short yaku/action tokens for the game translator.

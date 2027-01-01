@@ -68,6 +68,8 @@ class WatchCheck(TestCase):
     def test_explicit_stop_and_progress_always_win(self):
         for fields, outcome in [
                 ({'resume_allowed':False},'inactive'), ({'finish_after':True},'inactive'),
+                ({'break_pending':True},'resting'), ({'resting':True},'resting'),
+                ({'room':'王座之间','mode':'四人南'},'invalid_state'),
                 ({'enabled':False},'inactive'), ({'logon_id':'changed'},'different_login'),
                 ({'restarting':True},'handoff'), ({'target':None},'invalid_state'),
                 ({'room':'unknown'},'invalid_state'), ({'panel_created':2900.},'starting'),

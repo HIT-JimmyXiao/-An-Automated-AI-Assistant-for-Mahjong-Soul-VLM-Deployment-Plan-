@@ -27,9 +27,11 @@ _CONVERT = str.maketrans({
     '餘':'余', '額':'额', '護':'护', '無':'无', '驗':'验', '證':'证', '碼':'码',
     '與':'与', '現':'现', '錢':'钱', '裡':'里', '獲':'获',
 })
-_ROOMS = {'铜之间', '银之间', '金之间', '玉之间', '王座之间'}
+ROOM_TIERS = ('铜之间', '银之间', '金之间', '玉之间', '王座之间')
+_ROOMS = set(ROOM_TIERS)
+ROOM_SCROLL = {'向下滚动房间列表':1, '向上滚动房间列表':-1}
 _HOME = {'友人场','比赛场','大会室','活动场','休闲场','特殊场'}
-SUPPORTED_ROOMS = ('银之间','铜之间')
+SUPPORTED_ROOMS = ('银之间','铜之间',*ROOM_TIERS[2:])
 _MODES = {p+'人'+d+suffix for p in '三四' for d in '东南' for suffix in ('','风','场','风场')}
 _RETURN = {'返回大厅','回到大厅','返回主界面','回到首页','返回首页'}
 _QUEUED = ('匹配中','取消匹配','等待匹配','匹配成功','正在匹配','正在寻找对局')
@@ -119,12 +121,14 @@ def _bronze_heading(compact=False):
     return ref
 
 
-def _room_layout(img):
+def _menu_headers(img,engine=None):
+    """Find the fixed header first, even if the list is scrolled or disabled."""
     h,w = img.shape[:2]
     for cols in dict.fromkeys((round(684*w/h),1280)):
         a = cv2.resize(img,(cols,684),interpolation=cv2.INTER_AREA)
         x0 = round(.48*cols)
         header = _ink(a[128:214,x0:], 'gold')
+        known=False
         for group,bronze in ((_RANKED,0),(_SILVER,0),(_SILVER,1),(_SILVER,2)):
             name,_,code = group[0]
             if bronze:
@@ -151,21 +155,119 @@ def _room_layout(img):
             cx,cy = x0+u+52, 128+v+18
             if not .54*cols <= cx <= .89*cols or not 153 <= cy <= 189:
                 continue
-            labels = [_Word(name,1.,round(cx*w/cols),round(cy*h/684),True)]
-            for j,(text,color,shape) in enumerate(group[1:]):
-                x,y = cx-7,cy+83+104*j
-                roi = a[y-32:y+32, x-96:x+96]
-                patch = cv2.resize(_ink(roi,color),(48,16),interpolation=cv2.INTER_AREA)
-                template = _glyph(shape,16)
-                if cv2.matchTemplate(patch,template,cv2.TM_CCOEFF_NORMED)[0,0] < .72:
-                    break
-                # Check 四 vs 三 and 東 vs 南 independently of the shared 人.
-                if any(cv2.matchTemplate(patch[:,i:i+16],template[:,i:i+16],
-                       cv2.TM_CCOEFF_NORMED)[0,0] < .65 for i in (0,32)):
-                    break
-                labels.append(_Word(text,1.,round(x*w/cols),round(y*h/684),True))
-            if len(labels)==4:
-                return labels
+            known=True
+            yield a,cx,cy,name
+        if not known and engine is not None:
+            # Locate 之間 independently, then read the full heading without
+            # the adjacent 返回. A suffix alone never determines a room.
+            tail=cv2.resize(_glyph(_SILVER[0][2],18),(104,36))[:,36:]
+            sim=cv2.matchTemplate(header,tail,cv2.TM_CCOEFF_NORMED)
+            _,quality,_,(u,v)=cv2.minMaxLoc(sim)
+            if quality<.72:continue
+            sim[max(0,v-10):v+11,max(0,u-30):u+31]=0.
+            if sim.max()>.68:continue
+            cx,cy=x0+u+16,128+v+18
+            if not .54*cols<=cx<=.89*cols or not 153<=cy<=189:continue
+            boxes=[a[cy-dy:cy+dy,cx-56-extra:cx+56]
+                   for extra in (0,32) for dy in (17,20)]
+            lines,_=engine().text_rec([np.ascontiguousarray(b) for b in boxes])
+            if not lines or len(lines)!=len(boxes):continue
+            names=[_norm(t) for t,c in lines if c>=.65 and _norm(t) in _ROOMS]
+            if len(set(names))!=1 or len(names)<2 or names[0] not in ROOM_TIERS[2:]:continue
+            name=names[0]
+            if not any(_norm(t)==name and c>=.80 for t,c in lines):continue
+            yield a,cx-(16 if name=='王座之间' else 0),cy,name
+
+
+def _lock_ink(a,x,y):
+    b,g,r=cv2.split(a[y-12:y+12,x-43:x+43].astype(np.int16))
+    return ((r>142)&(r-g>55)&(g-b>8)).mean()>.08
+
+
+def _matches_row(a,x,y,row):
+    name,color,shape=row
+    if name in _MODES and _lock_ink(a,x,y+1):return False
+    patch=cv2.resize(_ink(a[y-32:y+32,x-96:x+96],color),(48,16),interpolation=cv2.INTER_AREA)
+    template=_glyph(shape,16)
+    if cv2.matchTemplate(patch,template,cv2.TM_CCOEFF_NORMED)[0,0]<.72:return False
+    # Check 四 vs 三 and 東 vs 南 independently of the shared 人.
+    return all(cv2.matchTemplate(patch[:,i:i+16],template[:,i:i+16],
+               cv2.TM_CCOEFF_NORMED)[0,0]>=.65 for i in (0,32))
+
+
+def _upper_row(a,x,y,room,engine):
+    """Two independent readings of a completely visible row below Gold."""
+    width=118 if room=='王座之间' else 98
+    region=a[y-32:y+32,x-width:x+width]
+    if region.shape[:2]!=(64,2*width):return False
+    ink=(region.max(2)>125).astype(np.uint8)
+    if ink[:,:width//2].mean()<.04 or ink[:,-width//2:].mean()<.04:return False
+    masks=[region,region[3:-3,5:-5],cv2.cvtColor(ink*255,cv2.COLOR_GRAY2BGR)]
+    lines,_=engine().text_rec([np.ascontiguousarray(b) for b in masks])
+    if not lines or len(lines)!=3:return False
+    names=[_norm(t) for t,p in lines if p>=.62 and _norm(t)]
+    if any(r[:-2] in t for r in _ROOMS-{room} for t in names):return False
+    if names.count(room)>=2 and any(_norm(t)==room and p>=.80 for t,p in lines):return True
+    # Some calligraphic 間 readings end in 開 or 閣. Confirm the suffix
+    # against the contour shared by the first three rows, plus two OCR
+    # readings of the distinct prefix. Never select a row by order alone.
+    if sum(t.startswith(room[:-2]+'之') for t in names)<2:return False
+    tail=_glyph(_RANKED[3][2],16)[:,16:]
+    shape=cv2.resize(tail,(128,64))
+    corr=cv2.matchTemplate(ink*255,shape,cv2.TM_CCOEFF_NORMED)
+    return corr.max()>=.62
+
+
+def _scrolled_rows(a,cx,cy,engine):
+    """Gold is fully visible throughout the scroll range of the five rooms."""
+    x=cx-7
+    mask=_ink(a[cy+32:cy+403,x-96:x+96],'gold')
+    ref=cv2.resize(_glyph(_RANKED[3][2],16),(192,64))
+    sim=cv2.matchTemplate(mask,ref,cv2.TM_CCOEFF_NORMED)
+    _,quality,_,(_,v)=cv2.minMaxLoc(sim)
+    if quality<.63:return []
+    sim[max(0,v-10):v+11]=0.
+    if sim.max()>.60:return []
+    anchor=cy+64+v
+    if not cy+65<=anchor<=cy+293 or not _matches_row(a,x,anchor,_RANKED[3]):return []
+    rows=[]
+    for i,room in enumerate(ROOM_TIERS):
+        y=anchor+104*(i-2)
+        if not cy+64<=y<=cy+371:continue
+        matched=_matches_row(a,x,y,_RANKED[i+1]) if i<3 else _upper_row(a,x,y,room,engine)
+        if matched:rows.append((room,x,y))
+    return rows if len(rows)>=2 else []
+
+
+def _room_layout(img,engine=None,*,heading_only=False):
+    h,w=img.shape[:2]
+    for a,cx,cy,name in _menu_headers(img,engine):
+        cols=a.shape[1]
+        def word(t,x,y):
+            return _Word(t,1.,round(x*w/cols),round(y*h/684),True)
+        header=word(name,cx,cy)
+        if heading_only:return [header]
+        group=_RANKED if name=='段位场' else _SILVER
+        rows=[]
+        for j,row in enumerate(group[1:]):
+            x,y=cx-7,cy+83+104*j
+            if not _matches_row(a,x,y,row):break
+            rows.append(word(row[0],x,y))
+        if len(rows)==3:return [header,*rows]
+        if group is _SILVER and len(rows)==2 and engine is not None:
+            # Four- and three-player ranks are independent. The last row
+            # can be locked while both four-player modes are available.
+            # Missing or clipped text alone is insufficient evidence.
+            x,y=cx-7,cy+292
+            if _lock_ink(a,x,y):
+                crops=[np.ascontiguousarray(a[y-hh:y+hh,x-ww:x+ww])
+                       for hh,ww in ((13,45),(16,52))]
+                lines,_=engine().text_rec(crops)
+                if lines and len(lines)==2 and all(_norm(t)=='段位不符' and p>=.92 for t,p in lines):
+                    return [header,*rows]
+        if group is _RANKED and engine is not None:
+            shifted=_scrolled_rows(a,cx,cy,engine)
+            if shifted:return [header,*(word(*r) for r in shifted)]
     return []
 
 
@@ -198,8 +300,8 @@ def _home_layout(img, shapes):
     return []
 
 
-def _layout(img):
-    return _home_layout(img,_WEB_HOME) or _home_layout(img,_HOME_SHAPES) or _room_layout(img)
+def _layout(img,engine=None):
+    return _home_layout(img,_WEB_HOME) or _home_layout(img,_HOME_SHAPES) or _room_layout(img,engine)
 
 
 def _gold_label(img, x, y, half_width, code):
@@ -367,7 +469,8 @@ class Lobby:
         self.mode = _norm(mode)
         if self.mode not in ('四人东','四人南'):
             raise ValueError('仅可选择四人东或四人南')
-        if room not in SUPPORTED_ROOMS:raise ValueError('仅可选择银之间或铜之间')
+        if room not in SUPPORTED_ROOMS or (room in ROOM_TIERS[2:] and self.mode!='四人东'):
+            raise ValueError('请选择有效的段位房间和赛制')
         self.room=room
         self.expected=room+self.mode
         self.other=(_ROOMS-{room})|_HOME
@@ -382,6 +485,17 @@ class Lobby:
     @property
     def entry_steps(self):
         return '进入段位场','选择'+self.room,self.room+' · '+self.mode
+
+    def mode_heading(self,img):
+        """The actual room title, including menus where every mode is disabled."""
+        if not _valid(img):return None
+        words=_room_layout(img,self._engine,heading_only=True)
+        return words[0] if words and words[0].text in _ROOMS else None
+
+    def ranked_rows(self,img):
+        if not _valid(img):return []
+        words=_room_layout(img,self._engine)
+        return words if words and words[0].text=='段位场' else []
 
     @property
     def confirmed(self):
@@ -419,9 +533,9 @@ class Lobby:
             name,confidence=self._title(img)
             if name==title and confidence>=.93:return name,confidence
         opposite='南' if self.mode=='四人东' else '东'
-        foreign='铜' if self.room=='银之间' else '银'
+        foreign=tuple(r[:-2] for r in self.other if r in _ROOMS)
         if title==self.expected or any(t in title for t in
-                (opposite,foreign,'三','金','玉','王座',*_HOME,*_BLOCK)):
+                (opposite,*foreign,'三',*_HOME,*_BLOCK)):
             self._remember_title(title,score)
             return line
         if not title.endswith('之间'+self.mode):
@@ -457,6 +571,8 @@ class Lobby:
             h,w=img.shape[:2]
         k=h/1369
         def crop(x,y,dx,dy):
+            if self.room=='王座之间' and x==274 and y==267:
+                dx=max(dx,168)
             cx,cy=round(w/2+(x-1280)*k),round(y*k)
             d,e=round(dx*k),round(dy*k)
             return np.ascontiguousarray(img[cy-e:cy+e,cx-d:cx+d])
@@ -472,8 +588,9 @@ class Lobby:
             match=_locate_gold(large,1053,1007,_MATCH_GOLD)
             if match:point=tuple(round(v/2) for v in match)
         if not point:return None
+        width=414 if self.room=='王座之间' else 380
         results=self._fixed_words(img,[(1280,314,145,46),(1280,560,152,34),
-             (1280,647,380,44),(1280,731,160,31),(1503,1007,90,39)])
+             (1280,647,width,44),(1280,731,160,31),(1503,1007,90,39)])
         if len(results)!=5 or min(c for t,c in results)<.90:return None
         header,query,mode,end,cancel=[_norm(txt) for txt,_ in results]
         # OCR may omit 銅 completely, even when it is confident about the
@@ -607,7 +724,8 @@ class Lobby:
             opposite='南' if self.mode=='四人东' else '东'
             if (not self.confirmed or summary or blue_fraction>=.10
                     or not results[0][1]<.90 or any(s in room for s in self.other | set(_BLOCK))
-                    or any(s in room for s in ('铜' if self.room=='银之间' else '银','金','玉','王座','三',opposite))
+                    or any(s in room for s in ('三',opposite))
+                    or any(r[:-2] in room for r in _ROOMS-{self.room})
                     or not _rank_layout(img) or not self._rank_scores(img,boxes[3:7],results[3:7])):
                 return []
             return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),
@@ -658,7 +776,7 @@ class Lobby:
                 return '终局'
             # Each supported menu requires its full set of matching glyphs.
             # A generic OCR occurrence of 确认, 结算 or 流局 is insufficient.
-            if include_lobby and _layout(img):return '大厅'
+            if include_lobby and _layout(img,self._engine):return '大厅'
         except Exception:
             return None
         return None
@@ -684,7 +802,7 @@ class Lobby:
         # A failed ranking check must not become a generic OCR "Confirm".
         if _rank_layout(img):return [_Word('顺位待核',0.,0,0)]
         if _summary_shape(img):return [_Word('终局待核',0.,0,0)]
-        labels = _layout(img)
+        labels = _layout(img,self._engine)
         if labels:
             return labels
         return self._ocr_words(img)
@@ -809,8 +927,24 @@ class Lobby:
             if ((self._stage=='ranked' or anchored or retry(self.entry_steps[1],'room'))
                     and len(strong & _ROOMS) >= 2 and not labels & _HOME):
                 selected = pick({self.room}, left=.30)
+                # The cropped fourth row at the lower edge can still be
+                # legible to whole-frame OCR while its button is clipped.
+                if selected and not anchored and self.room in ROOM_TIERS[2:] and selected.y>.795*h:
+                    return '等待段位场房间列表', None, None
                 if selected:
                     return '选择'+self.room, selected, 'room'
+                head=pick({'段位场'},left=.48)
+                gold=pick({'金之间'},left=.48)
+                if (anchored and head and gold and self.room not in rooms
+                        and labels==rooms|{'段位场'} and len(words)==len(labels)):
+                    # Drag only if the target falls outside the visible
+                    # area. A failed read of a visible row isn't a scroll.
+                    delta=(gold.y-head.y)*684/h+104*(ROOM_TIERS.index(self.room)-2)
+                    if delta<64 or delta>371:
+                        action='向下滚动房间列表' if delta>371 else '向上滚动房间列表'
+                        x=head.x-round(80*h/684)
+                        y=head.y+round((275 if delta>371 else 115)*h/684)
+                        return action,_Word(action,1.,x,y,True),'ranked'
             return '等待段位场房间列表', None, None
         if '段位场' in strong and strong & _HOME:
             rank = pick({'段位场'}, left=.48, top=.08, bottom=.88)
@@ -873,7 +1007,7 @@ class Lobby:
 
     def recheck_queue(self,img,label,point):
         """Revalidate room-specific menu actions on the actual dispatch frame."""
-        if label not in (*self.entry_steps,self.expected+' · 再来一场','确认匹配 · '+self.expected):
+        if label not in (*self.entry_steps,*ROOM_SCROLL,self.expected+' · 再来一场','确认匹配 · '+self.expected):
             return True
         if not _valid(img):return False
         probe=copy(self)
@@ -890,8 +1024,9 @@ class Lobby:
                     return False
                 actual,target,_=probe._decide(words,img.shape[1],img.shape[0])
                 if actual!=label:return False
-                if (label in self.entry_steps and probe._last and probe._last[0][0]==label
-                        and _layout(img)):
+                if ((label in ROOM_SCROLL or label==self.entry_steps[2] or
+                     (label in self.entry_steps and probe._last and probe._last[0][0]==label))
+                        and _layout(img,probe._engine)):
                     # Menu contours can survive behind a matching overlay.
                     # Read the current frame for vetoes before repeating.
                     if any(v.text in _DIALOG or any(t in v.text for t in _QUEUED+_BLOCK)

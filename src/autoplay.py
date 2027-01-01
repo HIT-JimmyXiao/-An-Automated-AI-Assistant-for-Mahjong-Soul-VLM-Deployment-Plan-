@@ -17,7 +17,7 @@ import room_fallback
 from table_link import table_id,send_local
 from engine import title, INDEX, same_river_faces
 from actions import abort_choice, reactions
-from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION, POINTS_ACTION
+from lobby import Lobby, REWARD_ACTION, SUMMARY_ACTION, SUMMARY_STAGE, RANK_ACTION, POINTS_ACTION, ROOM_SCROLL
 
 AFTER_SKIP_SECONDS = .80
 WINS=('自摸','荣和')
@@ -208,7 +208,7 @@ class Session:
     def recover(self,grab,img):
         """Handle an in-match connection or away notice before reading tiles."""
         if self.stopped.is_set():return True
-        if self.room_switch.source is not None and self.room_switch.handle(self,grab,img,monotonic()):
+        if self.room_switch.active and self.room_switch.handle(self,grab,img,monotonic()):
             return True
         if not recovery.modal_shape(img):
             self._modal_candidate=None
@@ -423,6 +423,14 @@ class Session:
     def call_context(self):
         if self.post_call is not None and (self.stopped.is_set() or monotonic()>self.call_until):
             self.post_call=None
+        # The call prediction has no measured river slots. Only after a
+        # verified discard tap can the reader use the original full frame.
+        original=self._discard_board
+        if (self.post_call is not None and self.awaiting and original is not None
+                and getattr(original,'_retry_slot',None) is not None
+                and original.hand==self.post_call.hand and original.banned==self.post_call.banned
+                and self.awaiting[0]==self.last[-1] and self.last[-1].startswith('切')):
+            return original
         return self.post_call
 
     def _raised_retry(self,grab,b,key,point,model):
@@ -479,7 +487,7 @@ class Session:
             # Keep their retry delay within the lobby's 35 s OCR context.
             verified_steps=(SUMMARY_ACTION,RANK_ACTION,POINTS_ACTION,REWARD_ACTION,
                             self.lobby.expected+' · 再来一场','确认匹配 · '+self.lobby.expected)
-            if label in self.lobby.entry_steps:
+            if label in self.lobby.entry_steps or label in ROOM_SCROLL:
                 delay=min(20,5*(self.retries+1))
             else:
                 delay=min(60,10*(self.retries+1)) if label in verified_steps+room_fallback.ACTIONS else float('inf')
@@ -607,7 +615,16 @@ class Session:
             with self._menu_gate:
                 if (self.finish_after.is_set() or self.stopped.is_set()
                         or menu_epoch!=self._menu_epoch):return False
-                sent=ready and send_local(grab.hwnd,client_point(),rect[2:])
+                if ready and not self.room_switch.before_send(self,label,monotonic()):return False
+                if label in ROOM_SCROLL:
+                    from table_link import send_scroll
+                    sent=ready and send_scroll(grab.hwnd,client_point(),rect[2:],ROOM_SCROLL[label])
+                else:
+                    sent=ready and send_local(grab.hwnd,client_point(),rect[2:])
+                if ready and not sent:
+                    # Lost acknowledgements also need a verified unchanged
+                    # menu before another entry attempt can be charged.
+                    self.room_switch.sent(self.lobby,label,monotonic())
         else:
             sent=ready and not self.stopped.is_set() and send_local(grab.hwnd,client_point(),rect[2:])
             # A local timeout can still deliver the click. Inspect the next
@@ -684,7 +701,7 @@ class Session:
         now=monotonic()
         if not self.bind(grab):return
         if b.kyoku and b.left>=0 and b.indicators:self.last_board_at=now
-        if self.room_switch.source is not None and b.kyoku and b.left>=0 and b.indicators and len(b.hand)%3 in (1,2):
+        if self.room_switch.active and b.kyoku and b.left>=0 and b.indicators and len(b.hand)%3 in (1,2):
             self.room_switch.clear()
         expected=self.call_context()
         if expected is not None:
@@ -762,6 +779,8 @@ class Session:
             self._discard_board=None
             if label.startswith('切') and len(b.rivers[0])>6 and getattr(b,'_river_slots',()):
                 self._discard_board=before if before is not None else deepcopy(b)
+                if self.post_call is not None and point in b._hand_points:
+                    self._discard_board._retry_slot=b._hand_points.index(point)
             self._record(grab,self._discard_board or b,report,label)
 
     def menu(self,grab,img):
@@ -786,7 +805,15 @@ class Session:
         if self._lobby_epoch!=epoch:
             self.lobby.reset_candidate()
             self._lobby_epoch=epoch
-        self.status,point=self.lobby.observe(img)
+        if self.room_switch.blocked:
+            self.status=self.room_switch.reason
+            return
+        observed_lobby=self.lobby
+        self.status,point=observed_lobby.observe(img)
+        if self.status in ('匹配中，等待牌桌','牌桌标题可见，等待发牌'):
+            self.room_switch.clear()
+        elif self.status in ('房间或模式未确认','等待段位场房间列表','等待明确的'+self.lobby.mode+'按钮'):
+            self.room_switch.resume_locked(img,self.lobby,monotonic())
         if self.awaiting_login:
             if point:self.awaiting_login=False
             elif self.status in ('等待大厅、结算或发牌','弹窗或交易待核，暂不操作'):
@@ -803,4 +830,4 @@ class Session:
                 self.last_feedback='画面已变 · '+previous
                 self.awaiting=None
         if point and not self.send(grab,img,point,self.status,('菜单',self.status),menu_epoch=epoch):
-            self.lobby.not_sent()
+            observed_lobby.not_sent()

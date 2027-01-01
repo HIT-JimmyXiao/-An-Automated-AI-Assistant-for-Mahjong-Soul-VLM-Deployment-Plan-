@@ -14,7 +14,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineProfile, QWebEngineView
 
-from table_link import (TITLE,TITLE_EN,TAP,ACK,PLACE,CLOSING,MUTEX,DUPLICATE,
+from table_link import (TITLE,TITLE_EN,TAP,ACK,PLACE,CLOSING,MUTEX,DUPLICATE,SCROLL_DOWN,SCROLL_UP,
                         _reachable,_move_into_view)
 URL='https://game.maj-soul.com/1/'
 
@@ -150,6 +150,37 @@ class Table(QWebEngineView):
         QTimer.singleShot(63,release)
         return True
 
+    def scroll_rooms(self,x,y,direction):
+        """A short local drag, never a tap on the partly visible fourth row."""
+        if self.closing or self.busy or not self.accepts() or direction not in (-1,1):return False
+        widget=self.focusProxy()
+        if widget is None or not widget.isVisible():return False
+        scale=self.devicePixelRatioF()
+        start=QPoint(round(x/scale),round(y/scale))
+        length=round(.245*min(self.height(),self.width()*9/16))
+        if length<40:return False
+        points=[start-QPoint(0,round(direction*length*i/8)) for i in range(9)]
+        if not all(self.rect().contains(p) and widget.rect().contains(widget.mapFrom(self,p))
+                   for p in points):return False
+        def event(p,kind,button,buttons):
+            pt=widget.mapFrom(self,p)
+            QApplication.sendEvent(widget,QMouseEvent(kind,QPointF(pt),QPointF(p),
+                QPointF(widget.mapToGlobal(pt)),button,buttons,Qt.NoModifier))
+        def advance(i):
+            try:
+                if i<len(points):
+                    event(points[i],QEvent.MouseMove,Qt.NoButton,Qt.LeftButton)
+                    QTimer.singleShot(22,lambda:advance(i+1))
+                    return
+                event(points[-1],QEvent.MouseButtonRelease,Qt.LeftButton,Qt.NoButton)
+            except RuntimeError:pass
+            self.busy=False
+        self.busy=True
+        event(start,QEvent.MouseMove,Qt.NoButton,Qt.NoButton)
+        event(start,QEvent.MouseButtonPress,Qt.LeftButton,Qt.LeftButton)
+        QTimer.singleShot(22,lambda:advance(1))
+        return True
+
     def nativeEvent(self,eventType,message):
         msg=W.MSG.from_address(int(message))
         # WA_ACTIVE / WA_CLICKACTIVE (taskbar or Alt+Tab) and SC_RESTORE.
@@ -160,12 +191,14 @@ class Table(QWebEngineView):
                 self._recall.start(0)
         if msg.message==PLACE:
             return True,self.place(bool(msg.wParam))
-        if msg.message==TAP:
+        if msg.message in (TAP,SCROLL_DOWN,SCROLL_UP):
             w,h=msg.wParam&65535,(msg.wParam>>16)&65535
             r=W.RECT()
             C.windll.user32.GetClientRect(W.HWND(msg.hWnd),C.byref(r))
             if (w,h)!=(r.right,r.bottom):return True,0
-            sent=self.tap(msg.lParam&65535,(msg.lParam>>16)&65535)
+            x,y=msg.lParam&65535,(msg.lParam>>16)&65535
+            if msg.message==TAP:sent=self.tap(x,y)
+            else:sent=self.scroll_rooms(x,y,1 if msg.message==SCROLL_DOWN else -1)
             return True,ACK if sent else 0
         return super().nativeEvent(eventType,message)
 
