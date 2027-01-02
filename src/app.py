@@ -392,6 +392,12 @@ class Window(QWidget):
             if (take_request(self.writer.folder,os.getpid(),self.panel_created,g.progress_epoch)
                     and verified==g.last_verified and g.worker and g.worker.poll() is None):
                 g.deadline=time.monotonic()
+        # A new panel starts with no verified discards. Never create a
+        # restart loop on launch or shorten the ordinary in-game timeout.
+        if (session and verified and verified==g.last_verified
+                and not self.play_clock.pending and session.lobby.rank_stalled()
+                and g.worker and g.worker.poll() is None):
+            g.deadline=time.monotonic()
         if not g.poll(verified,g.background,is_en()):return False
         from table_link import table_id
         target=session.target if session else None
@@ -743,6 +749,7 @@ def main():
     arg.add_argument('--lang',choices=['zh','en'],help='Interface language / 界面语言')
     arg.add_argument('--cpu',action='store_true',help='CPU only / 仅使用 CPU')
     arg.add_argument('--resume',help=argparse.SUPPRESS)
+    arg.add_argument('--carry-play-seconds',type=int,help=argparse.SUPPRESS)
     arg.add_argument('--background',action='store_true',help=argparse.SUPPRESS)
     arg.add_argument('--room',choices=tuple(ROOMS.values()),default='silver',
                      help='Target ranked room / 目标段位房间')
@@ -771,6 +778,11 @@ def main():
         win.break_box.setCurrentIndex(INTERVALS.index(win.play_clock.hours))
         win.setAttribute(Qt.WA_ShowWithoutActivating)
         win.resume_background=cfg.background
+    elif cfg.carry_play_seconds is not None and (cfg.auto_east or cfg.auto_south):
+        # Panel-only update with the existing client. Elapsed time grants no
+        # permission to enable autoplay or change the saved break interval.
+        win.play_clock.restore({'play_seconds':cfg.carry_play_seconds})
+        win.setAttribute(Qt.WA_ShowWithoutActivating)
     win.show()
     if cfg.auto_east or cfg.auto_south:
         win.room.setCurrentIndex(OPTIONS.index(choice))

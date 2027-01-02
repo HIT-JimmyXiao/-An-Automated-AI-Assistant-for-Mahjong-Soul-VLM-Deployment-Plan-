@@ -397,6 +397,21 @@ def _rank_layout(img):
     return True
 
 
+def _rank_coins(img):
+    """Copper rings above the PT badges, including the last animated row."""
+    h,w=img.shape[:2]
+    k=h/1369
+    for x,y,size in ((1917,298,33),(1916,572,27),(2040,805,27),(2164,1035,27)):
+        cx,cy,d=round(w/2+(x-1280)*k),round(y*k),round(size*k)
+        if d<6 or cx<d or cy<d or cx+d>w or cy+d>h:return False
+        b,g,r=cv2.split(img[cy-d:cy+d,cx-d:cx+d].astype(np.int16))
+        ring=(r>140)&(r-b>48)&(r-g>15)&(g>77)
+        mid=d//6
+        if not .39<ring.mean()<.65 or ring[d-mid:d+mid,d-mid:d+mid].mean()>.25:
+            return False
+    return True
+
+
 def _isolated_zero(img,box):
     """Check the entire score slot before taking single-digit OCR crops."""
     h,w=img.shape[:2]
@@ -500,6 +515,8 @@ class Lobby:
         self._candidate = None
         self._verified = None
         self._last = self._prior = None
+        self.rank_issue=''
+        self._rank_window=None
 
     @property
     def entry_steps(self):
@@ -570,6 +587,7 @@ class Lobby:
 
     def note_table(self, img):
         """Verify the actual in-game title. An uncertain read revokes replay."""
+        self._rank_window=None
         self._candidate = self._last = self._verified = self._prior = None
         self._stage = 'table'
         if not _valid(img):
@@ -688,11 +706,31 @@ class Lobby:
             verified[i]=a
         return _standing_scores(verified)
 
+    def _ink_heading(self,img):
+        # Winner artwork can be as bright as the heading. Reconstruct only
+        # the foreground at two colour tolerances and require both readings.
+        h,w=img.shape[:2]
+        k=h/1369
+        cx,cy=round(w/2-30*k),round(108*k)
+        dx,dy=round(80*k),round(43*k)
+        crop=img[cy-dy:cy+dy,cx-dx:cx+dx]
+        if not crop.size:return False
+        ink=np.max(np.abs(crop.astype(np.int16)-(239,240,248)),axis=2)
+        views=[]
+        for tolerance in (2,4):
+            if not .04<(ink<=tolerance).mean()<.45:return False
+            mask=np.clip((tolerance+1-ink)*255/tolerance,0,255).astype(np.uint8)
+            mask=cv2.resize(mask,(240,129),interpolation=cv2.INTER_CUBIC)
+            views.append(cv2.cvtColor(255-mask,cv2.COLOR_GRAY2BGR))
+        lines,_=self._engine().text_rec(views)
+        return len(lines)==2 and all(_norm(t)=='终局' and p>=.95 for t,p in lines)
+
     def _finish_page(self,img,*,passive=False):
         # The animated results leave the underlying playfield visible. OCR
         # often drops the second character of 確認. Verify the actual strokes,
         # the full room title, 終局 and all four score rows before accepting.
         h,w=img.shape[:2]
+        if not passive:self.rank_issue='等待核对终局确认按钮'
         point=_locate_gold(img,2276,1255,_CONFIRM_GOLD)
         if not point and h<650:
             # Re-read the same strokes at subpixel resolution on tiny clients.
@@ -722,16 +760,21 @@ class Lobby:
             check=self._fixed_words(cv2.convertScaleAbs(img,alpha=2.4),[(274,267,150,24)])
             if len(check)==1 and _norm(results[0][0]) in (self.expected,self.room+'四人束'):
                 results=[check[0],*results[1:]]
-        if len(results)!=len(boxes) or _norm(results[1][0])!='终局':return []
-        if not results[1][1]>=.90:
-            # Some window sizes clip the heading. Recheck the same text
-            # twice, and only when the four final rank badges are visible.
-            if (not .85<=results[1][1]<.90 or summary or blue_fraction>=.10
-                    or not _rank_layout(img)):
+        if not passive:self.rank_issue='等待核对终局标题'
+        if len(results)!=len(boxes):return []
+        heading,confidence=_norm(results[1][0]),results[1][1]
+        if heading!='终局' or not confidence>=.90:
+            if (not 0<=confidence<.90 or summary or blue_fraction>=.10
+                    or heading in ('流局','荒牌流局','途中流局') or re.search(r'[东南西北].*局',heading)
+                    or any(s in heading for s in _BLOCK) or not _rank_layout(img)):
                 return []
-            heads=self._fixed_words(img,[(1250,110,63,40),(1250,109,76,38)])
-            if len(heads)!=2 or not all(_norm(t)=='终局' and p>=.95 for t,p in heads):
-                return []
+            if heading=='终局' and confidence>=.85:
+                heads=self._fixed_words(img,[(1250,110,63,40),(1250,109,76,38)])
+                if len(heads)!=2 or not all(_norm(t)=='终局' and p>=.95 for t,p in heads):
+                    return []
+            elif not self._ink_heading(img):return []
+            results=[results[0],('终局',1.),*results[2:]]
+        if not passive:self.rank_issue='等待核对终局房间'
         results=[self.resolve_title(img,results[0]),*results[1:]]
         room,header,progress=[_norm(txt) for txt,_ in results[:3]]
         # At small scales the dim 東 can be read as 束. Require a separate
@@ -745,21 +788,25 @@ class Lobby:
             if name==self.expected and confidence>=.93:
                 room=name
                 results=[(name,confidence),*results[1:]]
-        # Winner artwork sometimes covers the room name. Only carry forward
-        # this client's unexpired table check for a complete four-seat ranking.
-        # This path cannot select a room, request a rematch or renew the check.
+        # Winner artwork can cover the room name completely. A covered
+        # standings page can only be dismissed, never used to authorize play.
         expected=self.expected
         if room!=expected or not results[0][1]>=.90:
             opposite='南' if self.mode=='四人东' else '东'
-            if (not self.confirmed or summary or blue_fraction>=.10
+            if (self.mismatch or summary or blue_fraction>=.10
                     or not results[0][1]<.90 or any(s in room for s in self.other | set(_BLOCK))
                     or any(s in room for s in ('三',opposite))
                     or any(r[:-2] in room for r in _ROOMS-{self.room})
-                    or not _rank_layout(img) or not self._rank_scores(img,boxes[3:7],results[3:7])):
+                    or not _rank_layout(img)):
                 return []
-            return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),
-                    _Word(header,1.,w//2,round(108*k),True),
-                    _Word('最终顺位',1.,w//2,h//2,True),_Word('确认',1.,*point,True)]
+            recent=self.confirmed
+            if not recent and not _rank_coins(img):return []
+            if not passive:self.rank_issue='等待核对终局四家分数'
+            if not self._rank_scores(img,boxes[3:7],results[3:7]):return []
+            ranks=[_Word(header,1.,w//2,round(108*k),True),
+                   _Word('最终顺位',1.,w//2,h//2,True),_Word('确认',1.,*point,True)]
+            if not recent:return ranks
+            return [_Word(expected,1.,round(274*k),round(267*k),True,from_table=True),*ranks]
         # Verify the blue replay button in two independent crops next to
         # the gold confirm button. Avoid a full-page OCR timeout at 720p.
         if (h<900 and len(results)==9 and _norm(results[7][0]) in _AGAIN
@@ -791,6 +838,7 @@ class Lobby:
         elif progress_ok or self._wide_progress(img):
             stage='段位分'
         else:
+            if not passive:self.rank_issue='等待核对终局四家分数'
             if not self._rank_scores(img,boxes[3:7],results[3:7]):return []
             stage='最终顺位'
         return [_Word(room,1.,round(274*k),round(267*k),True),
@@ -813,9 +861,11 @@ class Lobby:
     def reset_candidate(self):
         """A preference change invalidates any half-confirmed menu target."""
         self._candidate=None
+        self._rank_window=None
 
     def invalidate_table(self):
         """Recheck the room and current hand after a connection interruption."""
+        self._rank_window=None
         self._candidate=self._verified=self._prior=self._last=None
         self._stage='unknown'
         self.seen_title=''
@@ -872,7 +922,7 @@ class Lobby:
     def _decide(self, words, w, h):
         """Return (status, matched word, next stage), or a passive status."""
         labels = {v.text for v in words}
-        if '顺位待核' in labels:return '等待核对终局房间和四家分数',None,None
+        if '顺位待核' in labels:return self.rank_issue or '等待核对终局房间和四家分数',None,None
         if '终局待核' in labels:return '等待明确的对局结算',None,None
         strong = {v.text for v in words if v.confidence >= .84}
         def pick(accepted, left=.05, top=.10, bottom=.96):
@@ -907,6 +957,11 @@ class Lobby:
                 and all(v.anchored for v in words) and replay.y>.88*h and replay.x>.66*w):
             return self.expected+' · 再来一场',replay,'queue'
         stage=labels & {'最终顺位','段位分',SUMMARY_STAGE}
+        if (labels=={'终局','最终顺位','确认'} and len(words)==3
+                and all(v.anchored for v in words) and not self.mismatch):
+            # No room was supplied. Leave table verification unset and
+            # require fresh room evidence on any subsequent rematch screen.
+            return RANK_ACTION,pick({'确认'},left=.65,top=.80,bottom=.98),'unknown'
         if (len(stage)==1 and labels=={'终局',self.expected,'确认'}|stage
                 and all(v.anchored for v in words) and pick({'确认'},left=.65,top=.80,bottom=.98)):
             if any(v.from_table for v in words):
@@ -986,9 +1041,17 @@ class Lobby:
                 return '进入段位场', rank, 'ranked'
         return '等待大厅、结算或发牌', None, None
 
+    def rank_stalled(self):
+        """A gap in observations never counts as time on the results screen."""
+        window=self._rank_window
+        if not window:return False
+        start,last,_=window
+        return last-start>=90 and 0<=monotonic()-last<2
+
     def observe(self, img):
         """Return (label, client point or None). No side effects on the client."""
         self._prior = None
+        previous,self._rank_window=self._rank_window,None
         start = monotonic()
         if self._stage in ('ranked','room') and start - self._entered > 35:
             self._stage = 'unknown'
@@ -1011,6 +1074,14 @@ class Lobby:
             label,target,following='确认匹配 · '+self.expected,rematch,'queue'
         else:
             label, target, following = self._decide(words, w, h)
+            # An ignored tap and a failed OCR read can alternate indefinitely.
+            # Count the actual standings, independent of the text or tap count.
+            if (not self.mismatch and any(v.text in ('最终顺位','顺位待核') for v in words)
+                    and _rank_layout(img) and _rank_coins(img)):
+                since=now
+                if previous and previous[2]==(w,h) and 0<=now-previous[1]<=6:
+                    since=previous[0]
+                self._rank_window=(since,now,(w,h))
         if not target:
             self._candidate = None
             return label, None

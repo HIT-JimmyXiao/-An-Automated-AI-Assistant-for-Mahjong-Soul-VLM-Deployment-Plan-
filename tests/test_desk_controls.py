@@ -97,6 +97,35 @@ class DeskControls(unittest.TestCase):
             self.assertFalse(s['enabled'] or s['resume_allowed'] or s['watchdog'])
             self.assertGreater(s['break_until'],time.time()+3595)
 
+    def test_stuck_standings_shorten_guard_only_after_verified_play(self):
+        guard = self.install_guard()
+        w = self.w
+        w.auto_btn.click()
+        with patch.object(w.auto.lobby, 'rank_stalled', return_value=True), \
+                patch.object(w, 'close') as close, patch('stall_guard.take_request', return_value=False):
+            self.assertFalse(w.check_guard())
+            w.auto.log.last_verified = 'first verified discard'
+            self.assertFalse(w.check_guard())
+            w.play_clock.pending = True
+            self.assertFalse(w.check_guard())
+            w.play_clock.pending = False
+            close.assert_not_called()
+            self.assertTrue(w.check_guard())
+            self.assertTrue(w.restarting)
+            self.assertLessEqual(guard.deadline, time.monotonic())
+            close.assert_called_once()
+
+    def test_stop_after_match_revokes_even_an_expired_standings_timer(self):
+        guard = self.install_guard()
+        w = self.w
+        w.auto_btn.click()
+        w.auto.log.last_verified = guard.last_verified = 'verified'
+        w.auto.set_finish_after(True)
+        with patch.object(w.auto.lobby, 'rank_stalled', return_value=True), patch.object(w, 'close') as close:
+            self.assertFalse(w.check_guard())
+            self.assertFalse(guard.token)
+            close.assert_not_called()
+
     def test_manual_finish_overrides_automatic_break(self):
         w,g=self.due_break()
         w.finish_btn.click()

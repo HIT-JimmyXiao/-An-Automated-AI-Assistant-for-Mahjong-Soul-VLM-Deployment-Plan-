@@ -65,6 +65,83 @@ class OccludedRanksTests(unittest.TestCase):
                 self.words[0] = (name, .67)
                 self.assert_no_action()
 
+    def bright_standings(self):
+        self.words[:2] = [('', 0.), ('终人', .58)]
+        self.img[65:151, 1170:1330] = (253, 244, 231)
+        for x in (1205, 1265):
+            self.img[80:132, x:x+20] = (239, 240, 248)
+        for x, y, r in ((1917, 298, 29), (1916, 572, 23),
+                        (2040, 805, 23), (2164, 1035, 23)):
+            cv2.circle(self.img, (x, y), r, (65, 120, 210), -1)
+            cv2.circle(self.img, (x, y), r//3, (20, 20, 20), -1)
+        read = self.lobby._engine().text_rec
+        read.return_value = ([('終局', .99), ('终局', .98)], None)
+        return read
+
+    def test_artwork_over_both_titles_can_only_dismiss_standings(self):
+        read = self.bright_standings()
+        self.assertIsNone(self.lobby.observe(self.img)[1])
+        self.clock.return_value += 1
+        self.assertEqual(self.lobby.observe(self.img), ('最终顺位 · 确认', CONFIRM))
+        self.assertEqual(len(read.call_args.args[0]), 2)
+        self.assertIsNone(self.lobby._verified)
+        self.assertFalse(self.lobby.confirmed)
+        self.assertEqual(self.lobby.finish_marker(self.img), '终局')
+        self.img[1215:1295, 1780:2048] = (180, 90, 55)
+        self.words[1] = ('終局', .99)
+        self.assert_no_action()
+
+    def test_artwork_requires_real_ink_two_exact_reads_and_no_conflicts(self):
+        read = self.bright_standings()
+        good = ('终局', .99)
+        for checks in ([good], [good, ('流局', .99)], [good, ('终局', .94)]):
+            read.return_value = (checks, None)
+            self.assert_no_action()
+        read.return_value = ([good, good], None)
+        for title in [('流局', .6), ('東四局', .4), ('取消', .5), ('确认', .96)]:
+            self.words[1] = title
+            self.assert_no_action()
+        self.words[1] = ('终人', .58)
+        self.words[0] = ('铜之间四人东', .62)
+        self.assert_no_action()
+        self.words[0] = ('', 0.)
+        self.img[65:151, 1170:1330] = 255
+        self.assert_no_action()
+
+    def test_cold_dismissal_rechecks_badges_scores_and_button(self):
+        self.bright_standings()
+        self.words[6] = ('12100', .99)
+        self.assert_no_action()
+        self.words[6] = (SCORES[3], .99)
+        self.img[1000:1070, 2130:2200] = 0
+        self.assert_no_action()
+        self.bright_standings()
+        self.layout.return_value = False
+        self.assert_no_action()
+        self.layout.return_value = True
+        self.gold.side_effect = None
+        self.gold.return_value = None
+        self.assert_no_action()
+
+    def test_rank_timeout_requires_continuous_recent_evidence(self):
+        self.bright_standings()
+        self.words[6] = ('12100', .99)
+        for at in range(100, 190, 5):
+            self.clock.return_value = at
+            self.assertEqual(self.lobby.observe(self.img), ('等待核对终局四家分数', None))
+            self.assertFalse(self.lobby.rank_stalled())
+        self.clock.return_value = 190.
+        self.lobby.observe(self.img)
+        self.assertTrue(self.lobby.rank_stalled())
+        self.clock.return_value += 3.
+        self.assertFalse(self.lobby.rank_stalled())
+        self.clock.return_value += 4.
+        self.lobby.observe(self.img)
+        self.assertFalse(self.lobby.rank_stalled())
+        self.img[1000:1070, 2130:2200] = 0
+        self.lobby.observe(self.img)
+        self.assertIsNone(self.lobby._rank_window)
+
     def test_stale_button_is_rechecked_and_only_verified_ranks_can_retry(self):
         self.verify_table()
         session = Session('四人东')
