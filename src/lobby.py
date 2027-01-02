@@ -397,6 +397,25 @@ def _rank_layout(img):
     return True
 
 
+def _isolated_zero(img,box):
+    """Check the entire score slot before taking single-digit OCR crops."""
+    h,w=img.shape[:2]
+    k=h/1369
+    x,y,dx,dy=box
+    cx,cy=round(w/2+(x-1280)*k),round(y*k)
+    dx,dy=round(dx*k),round(dy*k)
+    if cx<dx or cx+dx>w or cy<dy or cy+dy>h:return False
+    mask=cv2.inRange(img[cy-dy:cy+dy,cx-dx:cx+dx],(146,146,146),(255,255,255))
+    # One upright digit with a tall enclosed opening. A blank, another digit
+    # or a detached minus sign cannot be validated by just the centre crop.
+    parts,tree=cv2.findContours(mask,cv2.RETR_CCOMP,cv2.CHAIN_APPROX_SIMPLE)
+    if len(parts)!=2 or tree[0,0,2]!=1:return False
+    left,top,width,height=cv2.boundingRect(parts[0])
+    hole=cv2.boundingRect(parts[1])[3]
+    return (abs(left+width/2-dx)<=20*k and abs(top+height/2-dy)<=12*k
+            and 29*k<=width<=50*k and 50*k<=height<=74*k and hole>=height*.5)
+
+
 def _score_value(row):
     text,confidence=row
     value=text.strip().replace('−','-').replace('－','-')
@@ -655,7 +674,17 @@ class Lobby:
         for index,i in enumerate(missing):
             a,b=checks[2*index:2*index+2]
             if _score_value(a) is None or _score_value(a)!=_score_value(b):
-                return False
+                # A lone zero occupies only a fraction of the five-digit box.
+                # Never crop away a sign or another digit to force a match:
+                # all three full-width reads must already say exactly "0".
+                if not all(t.strip()=='0' and 0<p<=1 for t,p in (rows[i],a,b)):
+                    return False
+                if not _isolated_zero(img,boxes[i]):return False
+                x,y=boxes[i][:2]
+                tight=self._fixed_words(img,[(x,y,46,46),(x,y,40,43)])
+                if len(tight)!=2 or not all(t.strip()=='0' and .90<=p<=1 for t,p in tight):
+                    return False
+                a=tight[0]
             verified[i]=a
         return _standing_scores(verified)
 

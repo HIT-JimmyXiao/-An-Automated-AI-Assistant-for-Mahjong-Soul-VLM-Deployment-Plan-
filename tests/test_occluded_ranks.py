@@ -184,6 +184,49 @@ class OccludedRanksTests(unittest.TestCase):
             self.clock.return_value += .8
             self.assertEqual(self.lobby.observe(self.img), ('最终顺位 · 确认', CONFIRM))
 
+    def zero_standings(self):
+        self.words[:7] = [('銀之間·四人東', .96), ('終局', .96), ('', 0.),
+                          ('36000', .99), ('34000', .99), ('30000', .99), ('0', .47)]
+        cv2.ellipse(self.img, (1810, 1098), (14, 26), 0, 0, 360, (240, 240, 240), 10)
+        return [self.words[:7], [('0', .56), ('0', .69)], [('0', .92), ('0', .94)]]
+
+    def test_single_zero_after_weak_wide_reads_requires_two_frames(self):
+        reads = self.zero_standings()
+        with patch.object(self.lobby, '_fixed_words', side_effect=reads*2) as ocr:
+            self.assertIsNone(self.lobby.observe(self.img)[1])
+            self.clock.return_value += .8
+            self.assertEqual(self.lobby.observe(self.img.copy()), ('最终顺位 · 确认', CONFIRM))
+            boxes = ocr.call_args[0][1]
+            self.assertEqual(len(set(boxes)), 2)
+            self.assertTrue(all(b[:2] == (1821, 1095) and b[2] < 60 for b in boxes))
+
+    def test_zero_requires_agreement_and_consistent_standings(self):
+        for batch, pos, bad in [(0, 6, ('', .92)), (1, 0, ('-300', .83)),
+                                (1, 1, ('O', .84)), (2, 0, ('0', .89)),
+                                (2, 1, ('00', .94)), (2, 0, ('6', .99)),
+                                (0, 4, ('34100', .99))]:
+            reads = self.zero_standings()
+            reads[batch][pos] = bad
+            with self.subTest(batch=batch, bad=bad), patch.object(
+                    self.lobby, '_fixed_words', side_effect=reads):
+                self.assertFalse(self.lobby._finish_page(self.img))
+
+    def test_blank_or_truncated_score_cannot_pass_as_zero(self):
+        reads = self.zero_standings()
+        for kind in ('blank', 'minus', 'extra digit', 'solid'):
+            frame = self.img.copy()
+            if kind == 'blank':
+                frame[:] = 0
+            elif kind == 'solid':
+                frame[1070:1127, 1797:1823] = 255
+            else:
+                height = 8 if kind == 'minus' else 56
+                frame[1070:1070+height, 1730:1755] = 255
+            with self.subTest(kind=kind), patch.object(
+                    self.lobby, '_fixed_words', side_effect=reads) as ocr:
+                self.assertFalse(self.lobby._finish_page(frame))
+                self.assertEqual(ocr.call_count, 2)
+
     def test_invalid_or_missing_reread_must_not_infer_fourth_score(self):
         self.words[0] = ('銀之間·四人東', .98)
         self.words[3:7] = [('44100', .99), ('28900', .99), ('27300', .99), ('Y-300', .95)]
